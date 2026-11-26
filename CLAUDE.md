@@ -85,6 +85,11 @@
 - **`stat.sqlite` 與 `資料庫/原始檔/` 不進版控**（可由 harvest 重建）；要保存某次取數請把原始檔另存到 `案件/<案名>/原始報表/`。
 - **共用快照（2026-10-07 起）**：`python scripts/publish_db_snapshot.py` 以 SQLite backup 產生一致快照、VACUUM、完整性檢查，
   複製到 `local_paths.json` 的「資料庫快照」資料夾（公司 NAS）並逐 byte 核對、改寫同資料夾 README.txt。同事複製到本機使用，不直接讀寫 NAS 檔。
+- **保存與更新政策（2026-11-26 使用者決定）**：`stat.sqlite`、`lvr.sqlite` 都保留（約 2.1 GB 含原始檔），不定期全量重抓。
+  每月由月檢（排程 `yangu-monthly-checkup` 第 4 項）做兩件事：Codex 經 Herdr 跑離線健檢（index 自檢、SQLite integrity／quick_check 與筆數、JSON 可解析）；
+  Claude 跑 **`scripts/check_updates.py`（只偵測、不下載）** 比對各來源網站最新期別 vs 本機（12 實價登錄季別、03 漁業署、06b 臺南、10c 屏東年報、02 已入庫 qcode）。
+  有新期別只列報告；**等有案件需要時才補抓新期別**（stat_fetch／harvest／`lvr.py harvest <季別>`，會寫入資料庫）。
+  `check_updates.py` 只偵測「有沒有新的一期」，偵測不到平台對舊年度數字的回溯修正。
   首次發布：2026-10-07，223 MB，SHA-256 63EF0EE8…7400。
 - agrstat 破解要點：統計量與維度代碼以 **AES-ECB（金鑰 `2025000000000000`，寫在頁面 JS）** 加密於隱藏欄位；
   全選＝解密→Selected=true→把各維度 OriginCodeArray 塞進 `hidInquireGroup`（Position/SerialNo 用 Default 值）→
