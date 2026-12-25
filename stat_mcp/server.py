@@ -30,6 +30,7 @@ import tpe  # noqa: E402
 import tyc  # noqa: E402
 import hcc  # noqa: E402
 import lvr  # noqa: E402
+import ris  # noqa: E402
 import geo  # noqa: E402
 import harvest  # noqa: E402
 import store  # noqa: E402
@@ -85,6 +86,7 @@ INSTRUCTIONS = """統計資料機器人：查「某項統計資料該去哪裡�
 各縣市取數：同系統用 stat_query_dgbas；新北 stat_query_ntpc、高雄 stat_query_kcg、臺北 stat_query_tpe、
 桃園 stat_query_tyc、新竹市 stat_hcc_report（宜蘭、連江只有 Power BI，無法取數）。
 實價登錄（土地／房地交易單價、地號、使用分區）用 stat_lvr。
+村里／鄉鎮人口、戶數、年齡結構、老化指數用 stat_population（戶政司，按月）。
 
 典型流程：
 1. stat_search("關鍵字") 找候選：同時回主題速查、案件用表、地雷、來源、目錄細項（細項附查詢網址）。
@@ -765,6 +767,20 @@ def stat_lvr(county: str, district: str | None = None, kind: str = "買賣", tar
     ⚠ 租賃為申報案件，社宅包租代管與租賃住宅服務業者經手者比例偏高，非全部租約。"""
     return lvr.query(county, district, kind, target, zoning, date_from, date_to, seasons, exclude_special, limit,
                      building_type, main_use, rent_type, rooms, furnished, elevator, rent_service)
+
+
+@mcp.tool()
+def stat_population(county: str, district: str | None = None, village: str | None = None,
+                    ym: str | None = None, level: str | None = None, limit: int = 100) -> dict:
+    """戶政司村里人口（來源 13，戶籍登記、月底值，107 年起按月）：戶數、男女、0-14／15-64／65 歲以上、老化指數、扶養比。
+    county：現行縣市全名；district：鄉鎮市區；village：村里片段。
+    ym：民國 yyymm（例 11412）或年度 yyy（＝該年 12 月底）；未給取最新月份。首次查某月會下載全國資料（4 頁）後快取。
+    level：county｜district｜village；未給時，沒指定鄉鎮列各鄉鎮、指定鄉鎮列各村里。合計欄一併回傳。
+    ⚠ 戶籍人口不是常住人口（常住人口查人口及住宅普查，stat_census_query）。"""
+    r = ris.query(county, district, village, ym, level)
+    r["total_rows"] = len(r["rows"])
+    r["rows"] = r["rows"][:limit]
+    return r
 
 
 if __name__ == "__main__":

@@ -163,6 +163,10 @@ def benchmark(label, result, numeric):
     rec(label, ok, f"數值相符={numeric}；地區={status}")
 
 
+import ris  # noqa: E402
+
+r = ris.query("彰化縣", ym="11412", level="county")
+benchmark("彰化縣 114 年底人口＝1,210,206（戶政司）", r, r["合計"]["人口數"] == 1210206)
 r = kcg.query("AG300401RA", [114])
 benchmark("高雄市 114 耕地＝46,811", r, has_number(r["rows"], 46811))
 r = tpe.query("a05013901", [109])
