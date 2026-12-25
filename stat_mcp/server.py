@@ -17,6 +17,11 @@ import sys
 from pathlib import Path
 
 import pandas  # noqa: F401  ← 必須在 mcp.run() 前載入：Windows 上於 stdio 服務中才首次 import pandas 會卡死
+try:  # 基地周邊人口（segis.py）要用；同樣須在 mcp.run() 前載入，沒裝就只有該工具不能用
+    import geopandas  # noqa: F401
+    import pyogrio  # noqa: F401
+except ImportError:
+    pass
 from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -31,6 +36,7 @@ import tyc  # noqa: E402
 import hcc  # noqa: E402
 import lvr  # noqa: E402
 import ris  # noqa: E402
+import segis  # noqa: E402
 import geo  # noqa: E402
 import harvest  # noqa: E402
 import store  # noqa: E402
@@ -87,6 +93,7 @@ INSTRUCTIONS = """統計資料機器人：查「某項統計資料該去哪裡�
 桃園 stat_query_tyc、新竹市 stat_hcc_report（宜蘭、連江只有 Power BI，無法取數）。
 實價登錄（土地／房地交易單價、地號、使用分區）用 stat_lvr。
 村里／鄉鎮人口、戶數、年齡結構、老化指數用 stat_population（戶政司，按月）。
+基地周邊 N 公尺內人口（地段地號或經緯度）用 stat_nearby_population（SEGIS 估計值）。
 
 典型流程：
 1. stat_search("關鍵字") 找候選：同時回主題速查、案件用表、地雷、來源、目錄細項（細項附查詢網址）。
@@ -781,6 +788,18 @@ def stat_population(county: str, district: str | None = None, village: str | Non
     r["total_rows"] = len(r["rows"])
     r["rows"] = r["rows"][:limit]
     return r
+
+
+@mcp.tool()
+def stat_nearby_population(county: str, district: str | None = None, section: str | None = None,
+                           parcels: list[str] | None = None, lon: float | None = None, lat: float | None = None,
+                           radii: list[int] | None = None) -> dict:
+    """基地周邊人口（來源 14，SEGIS 最小統計區五歲年齡組）：各半徑內的人口、年齡結構、老化指數。
+    定位二擇一：district＋section（段名，含小段）＋parcels（地號，如 ["1177","160-423"]，用公司 NAS 地籍圖）；
+    或 lon＋lat（經緯度）。radii：公尺，預設 [500, 1000]，上限 10000。
+    首次查某縣市會下載圖與人口（約 1～2 分鐘）。
+    ⚠ 邊界統計區按面積比例分攤，是估計值不是戶籍實數；資料年月見回傳（落後戶政司約 1～2 年）；地籍圖為 111 年版。"""
+    return segis.nearby(county, district, section, parcels, lon, lat, radii or [500, 1000])
 
 
 if __name__ == "__main__":

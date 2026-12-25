@@ -17,3 +17,5 @@ pymupdf>=1.24        # 抽屏東縣統計年報 PDF 文字（import fitz）
 # --- 選用：案件腳本（scripts/）才需要 ---
 python-docx>=1.1     # 回測／讀書件 docx
 matplotlib>=3.8      # 重製氣候圖（make_figs_*）
+geopandas
+pyogrio

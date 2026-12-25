@@ -167,6 +167,11 @@ import ris  # noqa: E402
 
 r = ris.query("彰化縣", ym="11412", level="county")
 benchmark("彰化縣 114 年底人口＝1,210,206（戶政司）", r, r["合計"]["人口數"] == 1210206)
+import segis  # noqa: E402
+
+_, pop = segis.ensure("臺南市")
+rec("SEGIS 臺南市 113Y12M 最小統計區加總＝1,857,810",
+    pop["資料時間"] == "113Y12M" and sum(map(sum, pop["data"].values())) == 1857810, f"資料時間={pop['資料時間']}")
 r = kcg.query("AG300401RA", [114])
 benchmark("高雄市 114 耕地＝46,811", r, has_number(r["rows"], 46811))
 r = tpe.query("a05013901", [109])
