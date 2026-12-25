@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """臺北市中山區壓力/平行測試跑者(單一程序、單線、固定間隔;平行=多開程序)。
 用法: python cadastre_stress.py --sec 德惠段二小段 [--limit N] [--gap 1.5] [--tag 壓力]
-輸出: 壓力測試_中山區\<tag>_<段>.csv(每50筆寫一次、可續跑)+ <tag>_<段>.log.json
+輸出: 壓力測試_中山區/<tag>_<段>.csv(每50筆寫一次、可續跑)+ <tag>_<段>.log.json
 連續5筆失敗即停止。"""
 import os, sys, csv, time, json, argparse, re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cadastre_fast as F
 import moa
 
-BASE = r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\地號清單"
+BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), r"案件\臺北市_不動產交易分析\地號清單")
 SRC = os.path.join(BASE, "不重複地號清單_中山區_官方去重.csv")
 OUT = os.path.join(BASE, "壓力測試_中山區")
 BACKOFF = [5, 15, 30]

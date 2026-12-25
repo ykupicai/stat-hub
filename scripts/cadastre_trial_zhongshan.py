@@ -7,7 +7,7 @@ sys.path.insert(0, SK)
 import config; config.use_utf8_console()
 import cadlib as C, check, moa, api
 
-BASE = r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\地號清單"
+BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), r"案件\臺北市_不動產交易分析\地號清單")
 SRC = os.path.join(BASE, "不重複地號清單_中山區_官方去重.csv")
 OUT = os.path.join(BASE, "試跑_中山區")
 SECS = ["德惠段一小段", "北安段四小段"]

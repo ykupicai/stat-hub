@@ -16,10 +16,10 @@ import time
 from pathlib import Path
 
 import requests
-import urllib3
 from lxml import html as LH
 
-urllib3.disable_warnings()
+import geo
+
 BASE = "https://oas.bas.ntpc.gov.tw/DgbasWeb/Page/"
 SHOW = "https://oas.bas.ntpc.gov.tw/%e7%b6%b2%e9%a0%81%e8%b3%87%e6%96%99%e6%9f%a5%e8%a9%a2/ShowQuery.aspx"
 P = "ctl00$ctl00$ContentPlaceHolder3$ContentPlaceHolder1$"
@@ -29,21 +29,12 @@ OUT = ROOT / "資料庫" / "11_各縣市主計處資料庫查詢平台" / "新�
 SECTIONS = {"121": "新北市市政統計", "337": "新北市性別統計", "338": "新北市高齡統計", "339": "新北市幼齡統計"}
 
 
-def _session():
-    s = requests.Session()
-    s.verify = False
-    s.headers["User-Agent"] = "Mozilla/5.0"
-    return s
+import stat_http as http_client
+from stat_http import session as _session
 
 
 def _get(s, url, data=None):
-    for k in range(4):
-        try:
-            r = s.post(url, data=data, timeout=120) if data is not None else s.get(url, timeout=90)
-            return LH.fromstring(r.text)
-        except requests.RequestException:
-            time.sleep(5 * (k + 1))
-    raise RuntimeError(f"讀不到 {url}")
+    return LH.fromstring(http_client.read(s, url, data, timeout=http_client.FORM_TIMEOUT).text)
 
 
 def _form(d):
@@ -105,6 +96,7 @@ def find_table(table_id):
     raise ValueError(f"目錄中沒有表 ID {table_id}")
 
 
+@geo.county_guard("新北市", "areas")
 def query(table_id, years=None, areas=None):
     """回傳 {table, years_available, areas_available, rows}；rows 版型同 fetchers.dgbas_query。"""
     t = find_table(table_id)
@@ -122,14 +114,10 @@ def query(table_id, years=None, areas=None):
     areas_avail = [n for _, n in area_boxes]
 
     def ymatch(lbl):
-        m = re.search(r"\d{3,4}", lbl)
-        if not m or not years:
-            return not years
-        v = int(m.group())
-        return any(v in (int(y), int(y) + 1911, int(y) - 1911) for y in years)
+        return not years or any(http_client.year_matches(lbl, y) for y in years)
 
     sel_dates = [v for v, lbl in dates if ymatch(lbl)]
-    sel_areas = [v for v, n in area_boxes if not areas or any(a in n for a in areas)]
+    sel_areas = [v for v, n in area_boxes if not areas or any(geo.norm(a) in geo.norm(n) for a in areas)]
     if not sel_dates or (area_boxes and not sel_areas):
         return {"table": t, "years_available": years_avail, "areas_available": areas_avail, "rows": [],
                 "note": "年度或地區篩選後為空"}
@@ -149,12 +137,8 @@ def query(table_id, years=None, areas=None):
     for k, c in enumerate(complexes, 1):
         form += [(f"{P}lisComplex{k}", v) for v in c]
     form.append((P + "goon", "查詢"))
-    r = s.post(SHOW, data=form, headers={"Referer": t["page"]}, timeout=180)
-    dd = LH.fromstring(r.text)
-    def numcells(x):  # 結果頁另有「欄合計／列合計」功能表，挑數字格最多的那張才是資料表
-        return sum(1 for c in x.xpath(".//td") if re.fullmatch(r"[-\d,\.]+", " ".join(c.text_content().split()) or "x"))
-    tbs = sorted(dd.xpath("//table"), key=numcells, reverse=True)
-    rows = [] if not tbs or not numcells(tbs[0]) else [[" ".join(c.text_content().split()) for c in tr.xpath("./td|./th")] for tr in tbs[0].xpath(".//tr")]
+    r = http_client.read(s, SHOW, form, headers={"Referer": t["page"]})
+    rows = http_client.table_rows(LH.fromstring(r.text), "新北市")
     return {"table": t, "years_available": years_avail, "areas_available": areas_avail, "rows": rows}
 
 

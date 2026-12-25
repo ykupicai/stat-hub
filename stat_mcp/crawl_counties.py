@@ -28,9 +28,7 @@ def crawl_by_org(base):
     import requests
     import urllib3
     from lxml import html as LH
-    urllib3.disable_warnings()
     s = requests.Session()
-    s.verify = False
     s.headers["User-Agent"] = "Mozilla/5.0"
 
     def get(u):

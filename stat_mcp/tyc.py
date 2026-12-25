@@ -17,9 +17,9 @@ import time
 from pathlib import Path
 
 import requests
-import urllib3
 
-urllib3.disable_warnings()
+import geo
+
 B = "https://statbas.tycg.gov.tw/SDBTool_2/RestfulAPI/StatDB/EffectiveComplex/"
 CLASSES = ["02", "03", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20",
            "23", "24", "25", "26", "30", "31", "99"]
@@ -27,22 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "資料庫" / "11_各縣市主計處資料庫查詢平台" / "桃園市"
 
 
-def _session():
-    s = requests.Session()
-    s.verify = False
-    s.headers["User-Agent"] = "Mozilla/5.0"
-    return s
-
-
-def _getjson(s, url):
-    for k in range(4):
-        try:
-            r = s.get(url, timeout=180)
-            r.encoding = "utf-8-sig"
-            return json.loads(r.text)
-        except (requests.RequestException, ValueError):
-            time.sleep(5 * (k + 1))
-    raise RuntimeError(f"讀不到 {url}")
+import stat_http as http_client
+from stat_http import session as _session
+from stat_http import get_json as _getjson
 
 
 def crawl():
@@ -70,6 +57,7 @@ def crawl():
     return sum(len(g["children"]) for g in tree)
 
 
+@geo.county_guard("桃園市", "areas")
 def query(cuid, period="Y", years=None, areas=None):
     """years 給民國或西元年（取最小～最大），未給取全部。回傳 {meta, columns, rows}（長表）。"""
     s = _session()
@@ -78,13 +66,15 @@ def query(cuid, period="Y", years=None, areas=None):
         ys = [int(y) + 1911 if int(y) < 1000 else int(y) for y in years]
         url += f"&begin={min(ys)}0101&end={max(ys)}1231"
     j = _getjson(s, url)
+    if "Data" not in j or not isinstance(j["Data"], list):
+        raise ValueError("桃園平台缺少 Data 資料列")
     h = j.get("Header") or {}
     ckeys = sorted((k for k in h if re.fullmatch(r"ComplexHeaderName\d+", k)), key=lambda k: int(k[17:]))
     cols = [h.get("DataDateHeaderName", "資料日期"), h.get("PlaceHeaderName", "行政區")] + [h[k] for k in ckeys] + \
            [h.get("FValueHeaderName", "數值")]
     rows = []
     for d in j.get("Data") or []:
-        if areas and not any(a in (d.get("PlaceName") or "") for a in areas):
+        if areas and not any(geo.norm(a) in geo.norm(d.get("PlaceName")) for a in areas):
             continue
         dt = (d.get("DataDate") or "")[:10]
         rows.append([dt, d.get("PlaceName")] + [d.get(f"ComplexName{k[17:]}") for k in ckeys] + [d.get("FValue")])

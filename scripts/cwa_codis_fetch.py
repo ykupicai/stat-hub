@@ -15,11 +15,10 @@
     降水量   = Precipitation.Accumulation        （月總量）
     日照時數 = SunshineDuration.Total
 
-注意：政府網站憑證常缺 Subject Key Identifier，一律 verify=False。
+注意：使用預設憑證驗證，必要時指定可信的 REQUESTS_CA_BUNDLE。
 """
-import sys, json, requests, urllib3
+import sys, json, requests
 
-urllib3.disable_warnings()
 API = "https://codis.cwa.gov.tw/api/station"
 
 
@@ -32,7 +31,7 @@ def fetch_monthly(stn_id: str, stn_type: str = "cwb") -> dict:
     # type=report_year 回傳「該站全歷史逐月」；date 僅作為請求參數，不影響回傳範圍
     body = {"date": "2020-01-01T00:00:00", "type": "report_year",
             "stn_ID": stn_id, "stn_type": stn_type, "more": "", "start": "", "end": ""}
-    r = s.post(API, data=body, verify=False, timeout=180)
+    r = s.post(API, data=body, timeout=180)
     r.raise_for_status()
     return r.json()
 

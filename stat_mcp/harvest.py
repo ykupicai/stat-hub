@@ -25,7 +25,6 @@ from urllib.parse import urljoin
 from pathlib import Path
 
 import requests
-import urllib3
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from lxml import html as LH
@@ -33,12 +32,10 @@ from lxml import html as LH
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import store  # noqa: E402
 
-urllib3.disable_warnings()
 
 
 def _session():
     s = requests.Session()
-    s.verify = False
     s.headers["User-Agent"] = "Mozilla/5.0"
     return s
 
@@ -134,13 +131,21 @@ def harvest_agrstat(qcode, year_begin, year_end, title=None):
         form[f"ctl00_ContentPlaceHolder1_ucInquireAdvance_ucItemCode_panCode_{c['SerialNo']}"] = "on"
     form[P + "btnInquire"] = "查詢"
     yb, ye = int(year_begin), int(year_end)
-    try:  # 重抓時與資料庫既有範圍合併，避免整份覆寫後年度變少
-        row = store.connect().execute("SELECT note FROM datasets WHERE dataset_id=?", (f"agrstat:{qcode}",)).fetchone()
-        m = re.match(r"(\d+)-(\d+)", row[0]) if row and row[0] else None
-        if m:
-            yb, ye = min(yb, int(m.group(1))), max(ye, int(m.group(2)))
-    except Exception:  # noqa: BLE001
-        pass
+    if yb > ye:
+        raise ValueError("起年不可晚於迄年")
+    dsid = f"agrstat:{qcode}"
+    con = store.connect()
+    row = con.execute("SELECT note FROM datasets WHERE dataset_id=?", (dsid,)).fetchone()
+    if row:
+        m = re.match(r"(\d+)-(\d+)", row[0] or "")
+        if not m:
+            raise ValueError(f"{qcode} 舊年度範圍不明，保留原表")
+        yb, ye = min(yb, int(m[1])), max(ye, int(m[2]))
+    old_counts = dict(con.execute("SELECT year,count(value) FROM facts WHERE dataset_id=? GROUP BY year", (dsid,)))
+    con.close()
+    if set(old_counts) - set(range(yb, ye + 1)):
+        raise ValueError(f"{qcode} 舊資料年度與範圍不符，保留原表")
+    header = None
     per_year = len(meas) * math.prod(len(v) for v in dims.values())
     step = max(1, CELL_LIMIT // max(per_year, 1))
     if per_year > CELL_LIMIT:
@@ -162,18 +167,26 @@ def harvest_agrstat(qcode, year_begin, year_end, title=None):
             raise RuntimeError(f"{qcode} {a}-{b} 查無結果表（平台可能改版）")
         grid = store.html_table_grid(t[0])
         (raw_dir / f"{qcode}_{a}-{b}.html").write_text(r.text, encoding="utf-8")
-        if not rows_all:
-            rows_all = grid
-        else:  # 後續分段只取資料列（表頭相同）
-            meta, _ = store.parse_grid(grid)
-            body_start = next(i for i, row in enumerate(grid) if any(store._num(store._clean(c)) is not None for c in row[1:]))
-            rows_all += grid[body_start:]
+        meta, facts = store.parse_grid(grid, filled=True)
+        positions = meta.get("body_rows", [])
+        if not positions or not facts or {f["year"] for f in facts} != set(range(a, b + 1)):
+            raise ValueError(f"{qcode} {a}-{b} 實際年度或資料格不完整，保留舊表")
+        for year in range(a, b + 1):
+            if sum(f["year"] == year and f["value"] is not None for f in facts) < old_counts.get(year, 0):
+                raise ValueError(f"{qcode} {year} 有效格數減少，需人工核對")
+        if header is None:
+            header = grid[:positions[0]]
+            rows_all.extend(header)
+        elif header != grid[:positions[0]]:
+            raise ValueError(f"{qcode} {a}-{b} 分段表頭不一致")
+        rows_all.extend(grid[i] for i in positions)
     tmp = raw_dir / f"{qcode}_{yb}-{ye}.json"
     tmp.write_text(json.dumps(rows_all, ensure_ascii=False), encoding="utf-8")
-    con = store.connect()
     name = title or (d.xpath("string(//title)") or qcode).strip()
+    con = store.connect()
     res = store.save_dataset(con, f"agrstat:{qcode}", "02", f"{qcode} {name}", ye, url, tmp,
                              [(qcode, rows_all)], note=f"{yb}-{ye} 全選查詢；{len(chunks)} 段")
+    con.close()
     return res
 
 
@@ -203,7 +216,11 @@ def harvest_fa(year, packages=(7,)):
              for a in d.xpath('//a[contains(@href,"redirect_file")]')]
     con = store.connect()
     results = []
+    con.execute("CREATE TABLE IF NOT EXISTS fa_packages(year INTEGER, package INTEGER, PRIMARY KEY(year, package))")
     for pk in packages:
+        con.execute("DELETE FROM fa_packages WHERE year=? AND package=?", (year, pk))
+        con.commit()
+        first = len(results)
         hit = next(((t, u) for t, u in files if re.match(rf"^{int(pk)}\.?\D", t)), None)
         if not hit:
             results.append({"package": pk, "error": "找不到該分包"})
@@ -234,6 +251,12 @@ def harvest_fa(year, packages=(7,)):
                 r = store.save_dataset(con, f"fa:{year}:{Path(n).stem}", "03", f"{year}年漁業統計年報 {Path(n).stem}",
                                        int(year), u, out, sheets, note=f"第{pk}包 {zname}")
                 results.append({k: r[k] for k in ("dataset_id", "sheets", "facts")})
+        batch = results[first:]
+        if batch and all(x.get("facts") for x in batch):
+            con.execute("INSERT OR REPLACE INTO fa_packages VALUES(?,?)", (year, pk))
+            con.commit()
+        else:
+            results.append({"package": pk, "error": "分包未完整入庫，後續查詢會重試"})
     return results
 
 

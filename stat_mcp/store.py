@@ -41,7 +41,7 @@ CREATE INDEX IF NOT EXISTS ix_sheets_ds ON sheets(dataset_id);
 NUM = re.compile(r"^[-－]?\d+(\.\d+)?$")
 MARK = {"-", "－", "—", "…", "...", "‥", "*", "＊", "x", "X", "…(*)"}
 CJK = re.compile(r"[一-鿿]")
-YEAR = re.compile(r"(?:民國)?\s*(\d{2,3})\s*年")
+YEAR = re.compile(r"(?<!\d)(?:民國)?\s*((?:19|20)\d{2}|\d{2,3})\s*年")
 WYEAR = re.compile(r"^(19|20)\d{2}$")
 TITLE = re.compile(r"^(表|Table)\s*[\d\-\.（(]")
 AREA = re.compile(r"([一-鿿]{1,6}[縣市區鄉鎮])(?:[一-鿿]{0,4}[區鄉鎮市])?$")
@@ -97,7 +97,20 @@ def parse_grid(rows, filled=False):
         # 有數字且過半為資料格；或全為「-」等符號（容許夾一個文字標籤，例：第二層列標籤「魚類」）
         return bool(rest) and (bool(nums) and len(dl) >= 0.5 * len(rest) or (len(dl) >= 2 and len(dl) >= len(rest) - 1))
 
-    body_idx = [i for i, r in enumerate(rows) if is_body(r)]
+    # 只在表頭位置、且有欄軸線索時辨識數字年，避免誤把一般數值當年度。
+    axis = set()
+    for i, r in enumerate(rows):
+        cells = [x for x in r[lead + 1:] if x]
+        if not cells or not all(WYEAR.fullmatch(x) for x in cells):
+            if is_body(r) and not YEAR.search(r[lead]):
+                break
+            continue
+        if r[lead] in ("", "地區", "縣市", "區別", "年度", "年別", "項目", "項目別", "鄉鎮市區") and (
+                len(set(cells)) > 1 or r[lead] in ("年度", "年別")):
+            axis.add(i)
+        elif is_body(r):
+            break
+    body_idx = [i for i, r in enumerate(rows) if i not in axis and is_body(r)]
     # 資料區起點須在 3 列內還有另一列資料（容許空列、英文地名列交錯）；表頭上方孤立的「民國109年｜2020」之類不算
     for k, i in enumerate(body_idx):
         if len(body_idx) == 1 or (k + 1 < len(body_idx) and body_idx[k + 1] - i <= 3):
@@ -150,7 +163,7 @@ def parse_grid(rows, filled=False):
     for j in range(n_label, width):
         parts = [h[j] for h in header if h[j] and not TITLE.match(h[j]) and "單位" not in h[j] and "Unit" not in h[j]]
         if any(CJK.search(p) for p in parts):
-            parts = [p for p in parts if CJK.search(p)]
+            parts = [p for p in parts if CJK.search(p) or WYEAR.fullmatch(p)]
         dedup = []
         for p in parts:
             if not dedup or dedup[-1] != p:
@@ -166,7 +179,8 @@ def parse_grid(rows, filled=False):
             facts.append({"row_no": bi, "col_no": j, "row_label": rl, "col_label": cl,
                           "year": _year(rl) or _year(cl), "area": _area(rl) or _area(cl),
                           "value": _num(c), "raw": c})
-    return {"title": title, "unit": unit, "n_header": len(header), "n_label": n_label}, facts
+    return {"title": title, "unit": unit, "n_header": len(header), "n_label": n_label,
+            "body_rows": body_idx}, facts
 
 
 def _year(s):
@@ -175,7 +189,8 @@ def _year(s):
     for part in s.split(" / "):
         m = YEAR.search(part)
         if m:
-            return int(m.group(1))
+            val = int(m.group(1))
+            return val - 1911 if len(m.group(1)) == 4 else val
         if WYEAR.match(part.strip()):
             return int(part.strip()) - 1911
     return None
@@ -194,7 +209,19 @@ def _area(s):
     return None
 
 
+def fact_year(f, fallback, dataset_id):
+    # 農業部查詢可包含多個年度，資料集的迄年不能代表每一格。
+    if f["year"] is None and dataset_id.startswith("agrstat:"):
+        raise ValueError(f"{dataset_id} 第 {f['row_no'] + 1} 列無法判年，拒絕套用迄年")
+    return f["year"] if f["year"] is not None else fallback
+
+
 def save_dataset(con, dataset_id, source, title, year, url, local_path, sheets, note="", filled=True):
+    with con:
+        return _save_dataset(con, dataset_id, source, title, year, url, local_path, sheets, note, filled)
+
+
+def _save_dataset(con, dataset_id, source, title, year, url, local_path, sheets, note, filled):
     """sheets: list of (sheet_name, rows)。同 dataset_id 既有資料先刪再寫（重抓即覆蓋）。"""
     cur = con.cursor()
     old = [r[0] for r in cur.execute("SELECT sheet_id FROM sheets WHERE dataset_id=?", (dataset_id,))]
@@ -215,10 +242,11 @@ def save_dataset(con, dataset_id, source, title, year, url, local_path, sheets, 
         sid = cur.lastrowid
         cur.executemany("INSERT INTO facts VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         [(sid, dataset_id, source, f["row_no"], f["col_no"], f["row_label"], f["col_label"],
-                          f["year"] if f["year"] is not None else year, f["area"], f["value"], f["raw"]) for f in facts])
+                          fact_year(f, year, dataset_id), f["area"], f["value"], f["raw"]) for f in facts])
         total += len(facts)
         summary.append({"sheet_id": sid, "sheet": name, "title": meta["title"][:60], "facts": len(facts)})
-    con.commit()
+    if old and not total:
+        raise ValueError(f"{dataset_id} 重抓無有效格，保留舊表")
     return {"dataset_id": dataset_id, "sheets": len(sheets), "facts": total, "detail": summary}
 
 
@@ -252,7 +280,7 @@ def _fmt(v):
     return "" if v is None else str(v)
 
 
-def _read_ods(path, max_rep=300):
+def _read_ods(path):
     from odf import teletype
     from odf.opendocument import load
     from odf.table import Table
@@ -261,6 +289,7 @@ def _read_ods(path, max_rep=300):
     for t in doc.spreadsheet.getElementsByType(Table):
         grid, spans = [], []
         r = 0
+        pending_empty = 0
         for row in t.childNodes:
             if row.qname[1] == "table-row-group" or row.qname[1] == "table-header-rows":
                 rows_iter = [x for x in row.childNodes if x.qname[1] == "table-row"]
@@ -274,18 +303,30 @@ def _read_ods(path, max_rep=300):
                 for cell in rw.childNodes:
                     if cell.qname[1] not in ("table-cell", "covered-table-cell"):
                         continue
-                    crep = min(int(cell.getAttribute("numbercolumnsrepeated") or 1), max_rep)
-                    txt = teletype.extractText(cell).strip() if cell.qname[1] == "table-cell" else ""
+                    crep = int(cell.getAttribute("numbercolumnsrepeated") or 1)
                     if cell.qname[1] == "table-cell":
-                        cs = int(cell.getAttribute("numbercolumnsspanned") or 1)
-                        rs = int(cell.getAttribute("numberrowsspanned") or 1)
-                        if cs > 1 or rs > 1:
-                            spans.append((r, c, rs, cs))
-                    cells += [txt] * crep
+                        txt = teletype.extractText(cell).strip()
+                        if txt:
+                            if c + crep > 16384:
+                                raise ValueError("ODS 有效欄超出安全上限，拒絕截斷")
+                            cells.extend([""] * (c - len(cells)))
+                            cells.extend([txt] * crep)
+                            cs = int(cell.getAttribute("numbercolumnsspanned") or 1)
+                            rs = int(cell.getAttribute("numberrowsspanned") or 1)
+                            if cs > 1 or rs > 1:
+                                if crep > 1 or rrep > 1 or cs * rs > 100000:
+                                    raise ValueError("ODS 合併範圍過大或與重複格重疊")
+                                spans.append((r + pending_empty, c, rs, cs))
                     c += crep
-                for _ in range(min(rrep, 3) if not any(cells) else min(rrep, 50)):
-                    grid.append(list(cells))
-                    r += 1
+                if not cells:
+                    pending_empty += rrep
+                    continue
+                if r + pending_empty + rrep > 100000 or rrep * len(cells) > 2000000:
+                    raise ValueError("ODS 有效列超出安全上限，拒絕截斷")
+                grid.extend([] for _ in range(pending_empty))
+                grid.extend(list(cells) for _ in range(rrep))
+                r += pending_empty + rrep
+                pending_empty = 0
         out.append((t.getAttribute("name"), _trim(_fill_spans(grid, spans))))
     return out
 
@@ -359,7 +400,7 @@ def reparse_all(con=None):
         cur.execute("DELETE FROM facts WHERE sheet_id=?", (sid,))
         cur.executemany("INSERT INTO facts VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         [(sid, ds, src, f["row_no"], f["col_no"], f["row_label"], f["col_label"],
-                          f["year"] if f["year"] is not None else y, f["area"], f["value"], f["raw"]) for f in facts])
+                          fact_year(f, y, ds), f["area"], f["value"], f["raw"]) for f in facts])
         cur.execute("UPDATE sheets SET title=?, unit=?, n_header=?, n_label=?, n_facts=? WHERE sheet_id=?",
                     (meta["title"], meta["unit"], meta["n_header"], meta["n_label"], len(facts), sid))
     con.commit()

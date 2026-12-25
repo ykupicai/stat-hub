@@ -4,7 +4,7 @@
 重跑可續(worker 會略過已完成者)。"""
 import os, sys, csv, subprocess, time, json, glob
 from collections import Counter
-BASE = r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\地號清單"
+BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), r"案件\臺北市_不動產交易分析\地號清單")
 OUT = os.path.join(BASE, "中山區_全量")
 SRC = os.path.join(BASE, "不重複地號清單_中山區_官方去重.csv")
 W = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cadastre_stress.py")

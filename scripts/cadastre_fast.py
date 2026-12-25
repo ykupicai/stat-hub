@@ -92,7 +92,7 @@ def fast_one(city, town, section, landno, ctx, memo=None):
 if __name__ == "__main__":
     # 與原版比對: 取前次試跑的前 5 筆
     import csv
-    base = r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\地號清單\試跑_中山區\試跑結果.csv"
+    base = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), r"案件\臺北市_不動產交易分析\地號清單\試跑_中山區\試跑結果.csv")
     rows = list(csv.DictReader(open(base, encoding="utf-8-sig")))[:5]
     sec = rows[0]["段"]
     ctx = prepare("臺北市", "中山區", sorted({r["段"] for r in rows}))

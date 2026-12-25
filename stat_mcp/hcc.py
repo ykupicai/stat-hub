@@ -16,30 +16,21 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
-import urllib3
 from lxml import html as LH
 
-urllib3.disable_warnings()
+import geo
+
 U = "https://stat2.hccg.gov.tw/hccg_bas/calendar.aspx"
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "資料庫" / "11_各縣市主計處資料庫查詢平台" / "新竹市"
 
 
-def _session():
-    s = requests.Session()
-    s.verify = False
-    s.headers["User-Agent"] = "Mozilla/5.0"
-    return s
+import stat_http as http_client
+from stat_http import session as _session
 
 
 def _req(s, data=None):
-    for k in range(4):
-        try:
-            r = s.post(U, data=data, timeout=120) if data else s.get(U, timeout=90)
-            return LH.fromstring(r.text)
-        except requests.RequestException:
-            time.sleep(5 * (k + 1))
-    raise RuntimeError("讀不到 calendar.aspx")
+    return LH.fromstring(http_client.read(s, U, data, timeout=http_client.FORM_TIMEOUT).text)
 
 
 def _form(d):
@@ -132,6 +123,7 @@ def find(md):
     raise ValueError(f"目錄中沒有 md={md}")
 
 
+@geo.county_guard("新竹市", None)
 def fetch(md, period=None):
     """下載某報表某期（未給取最新一期）→ 回傳 {report, period, url, local, sheets:[{name, rows}]}。"""
     sys.path.insert(0, str(Path(__file__).parent))
@@ -143,7 +135,7 @@ def fetch(md, period=None):
     if p not in r["files"]:
         raise ValueError(f"md={md} 沒有 {p} 期；可用：{list(r['files'])}")
     url = r["files"][p]
-    raw = _session().get(url, timeout=120).content
+    raw = http_client.read(_session(), url).content
     ext = ".ods" if raw[:2] == b"PK" and b"opendocument" in raw[:200] else (
         ".xlsx" if raw[:2] == b"PK" else (".xls" if raw[:4] == b"\xd0\xcf\x11\xe0" else Path(url).suffix))
     local = ROOT / "資料庫" / "原始檔" / "11-新竹市" / f"md{md}_{p}{ext}"

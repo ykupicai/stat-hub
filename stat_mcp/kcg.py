@@ -15,20 +15,17 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 import requests
-import urllib3
 from lxml import html as LH
 
-urllib3.disable_warnings()
+import geo
+
 B = "https://pxweb.kcg.gov.tw/pxweb2007p/Dialog/"
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "資料庫" / "11_各縣市主計處資料庫查詢平台" / "高雄市"
 
 
-def _session():
-    s = requests.Session()
-    s.verify = False
-    s.headers["User-Agent"] = "Mozilla/5.0"
-    return s
+import stat_http as http_client
+from stat_http import session as _session
 
 
 def _b5(params):
@@ -36,14 +33,9 @@ def _b5(params):
 
 
 def _get(s, url, data=None):
-    for k in range(4):
-        try:
-            r = s.post(url, data=data, timeout=120) if data is not None else s.get(url, timeout=90)
-            r.encoding = "big5"
-            return r
-        except requests.RequestException:
-            time.sleep(5 * (k + 1))
-    raise RuntimeError(f"讀不到 {url}")
+    r = http_client.read(s, url, data, timeout=http_client.FORM_TIMEOUT)
+    r.encoding = "big5"
+    return r
 
 
 def crawl():
@@ -81,6 +73,7 @@ def find(ma):
     raise ValueError(f"目錄中沒有 {ma}")
 
 
+@geo.county_guard("高雄市", "areas")
 def query(ma, years=None, areas=None):
     """全選各維度（年度維度依 years 過濾、含地區名的維度依 areas 過濾），回傳 {table, dims, rows}。"""
     t = find(ma)
@@ -93,32 +86,43 @@ def query(ma, years=None, areas=None):
         if el.get("type", "").lower() not in ("submit", "button"):
             form.append((el.get("name"), el.get("value") or ""))
     nvar = int(dict(form).get("noofvar", "0") or 0)
+    selected, found, has_year = {}, set(), False
+    if not nvar:
+        raise ValueError("高雄查詢缺少維度，請確認版型")
     for i in range(1, nvar + 1):
         name = dict(form).get(f"var{i}", f"var{i}")
         opts = [(o.get("value"), o.text_content().strip()) for o in v.xpath(f'//select[@name="values{i}"]/option')]
         dims[name] = [lbl for _, lbl in opts]
         chosen = opts
         if years and re.search(r"年|期|時間", name):
-            def ok(lbl):
-                m = re.search(r"\d{3,4}", lbl)
-                return bool(m) and any(int(m.group()) in (y, y + 1911, y - 1911) for y in map(int, years))
-            chosen = [x for x in opts if ok(x[1])] or opts
-        elif areas and any(any(a in lbl for a in areas) for _, lbl in opts):
-            chosen = [x for x in opts if any(a in x[1] for a in areas)]
+            has_year = True
+            missing = [y for y in years if not any(http_client.year_matches(lbl, y) for _, lbl in opts)]
+            if missing:
+                raise ValueError(f"{name} 缺少指定年度 {missing}，可選：{dims[name]}")
+            chosen = [x for x in opts if any(http_client.year_matches(x[1], y) for y in years)]
+        elif areas:
+            matches = {a for a in areas if any(geo.norm(a) in geo.norm(lbl) for _, lbl in opts)}
+            if matches:
+                found.update(matches)
+                chosen = [x for x in opts if any(geo.norm(a) in geo.norm(x[1]) for a in matches)]
+        if not chosen:
+            raise ValueError(f"{name} 無可用項目")
+        selected[name] = [lbl for _, lbl in chosen]
         form += [(f"values{i}", val) for val, _ in chosen]
         form = [(k, (str(len(chosen)) if k == f"Valdavarden{i}" else val)) for k, val in form]
+    if years and not has_year:
+        raise ValueError("此表無可辨識年度維度")
+    if areas and set(areas) - found:
+        raise ValueError(f"此表不支援指定地區：{sorted(set(areas) - found)}")
     form += [("pxkonv", "asp1"), ("sel", "繼續")]
     body = "&".join(f"{quote(k, encoding='big5')}={quote(val, encoding='big5')}" for k, val in form)
-    r = s.post(B + "Saveshow.asp", data=body.encode("ascii"), timeout=180,
+    r = http_client.read(s, B + "Saveshow.asp", data=body.encode("ascii"),
                headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": url})
     r.encoding = "big5"
     dd = LH.fromstring(r.text)
 
-    def numcells(x):
-        return sum(1 for c in x.xpath(".//td") if re.fullmatch(r"[-\d,\.]+", " ".join(c.text_content().split()) or "x"))
-    tbs = sorted(dd.xpath("//table"), key=numcells, reverse=True)
-    rows = [] if not tbs or not numcells(tbs[0]) else [[" ".join(c.text_content().split()) for c in tr.xpath("./td|./th")] for tr in tbs[0].xpath(".//tr")]
-    return {"table": t, "dims": dims, "rows": rows}
+    rows = http_client.table_rows(dd, "高雄市")
+    return {"table": t, "dims": dims, "selected": selected, "rows": rows}
 
 
 if __name__ == "__main__":

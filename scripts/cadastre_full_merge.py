@@ -4,7 +4,7 @@ import os, sys, csv, glob, json, collections, re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cadastre_fast  # noqa  (載入 skill 路徑與 utf8 console)
 import cadlib as C
-BASE = r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\地號清單"
+BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), r"案件\臺北市_不動產交易分析\地號清單")
 OUT = os.path.join(BASE, "中山區_全量")
 SRC = os.path.join(BASE, "不重複地號清單_中山區_官方去重.csv")
 rd = lambda f: list(csv.DictReader(open(f, encoding="utf-8-sig")))

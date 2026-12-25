@@ -31,10 +31,33 @@ def sha256(p):
     return h.hexdigest().upper()
 
 
+def publish_verified(tmp, dest, expected):
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
+        stage = Path(f.name)
+    try:
+        shutil.copyfile(tmp, stage)
+        if sha256(stage) != expected:
+            raise RuntimeError("快照核對失敗，保留原版")
+        if dest.exists():
+            with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
+                backup = Path(f.name)
+            try:
+                shutil.copyfile(dest, backup)
+                if sha256(backup) != sha256(dest):
+                    raise RuntimeError("前版備份核對失敗")
+                backup.replace(dest.with_suffix(".sqlite.bak"))
+            finally:
+                backup.unlink(missing_ok=True)
+        stage.replace(dest)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
 def main():
     dest_dir = case_dir("資料庫快照")
-    tmp = Path(tempfile.gettempdir()) / f"stat_snapshot_{date.today():%Y%m%d}.sqlite"
-    src, dst = sqlite3.connect(SRC), sqlite3.connect(tmp)
+    with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as f:
+        tmp = Path(f.name)
+    src, dst = sqlite3.connect(SRC.resolve().as_uri() + "?mode=ro", uri=True), sqlite3.connect(tmp)
     src.backup(dst)
     dst.execute("VACUUM")
     ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
@@ -48,9 +71,7 @@ def main():
     if ok != "ok":
         raise SystemExit(f"快照完整性檢查失敗：{ok}")
     h = sha256(tmp)
-    shutil.copyfile(tmp, dest_dir / "stat.sqlite")
-    if sha256(dest_dir / "stat.sqlite") != h:
-        raise SystemExit("NAS 檔案與快照雜湊不符，請重跑")
+    publish_verified(tmp, dest_dir / "stat.sqlite", h)
     lines = [f"- {NAMES.get(s, s)}（{s}）：{n} 個資料集、{f:,} 筆數值" for s, n, f in stats] + [f"- 文字全文：{ndocs:,} 份"]
     readme = (f"stat-hub 統計資料庫快照\n========================\n\n檔案：stat.sqlite（約 {tmp.stat().st_size / 2**20:,.0f} MB）\n"
               f"快照日期：{date.today():%Y-%m-%d}\nSHA-256：{h}\n程式：https://github.com/ykupicai/stat-hub（私人 repo，安裝見 INSTALL.md）\n\n"

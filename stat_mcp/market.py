@@ -116,6 +116,40 @@ def area_market(county, district=None, zoning=None, n=SEASONS):
     return {"縣市": county, "鄉鎮市區": district, "期間": _period(rows, ss), "土地行情": _by_zone(rows, zoning), "注意": NOTE}
 
 
+def house_market(county, district=None, building_type=None, n=SEASONS):
+    """房價（房地交易，含附車位者）：依建物型態列單價、總價、建物面積中位數。building_type＝型態片段（透天、公寓、華廈、大樓）。"""
+    county, c = _open(county, district)
+    try:
+        ss = _seasons(c, county, n)
+        c.row_factory = sqlite3.Row
+        sql = (f"select * from lvr_tx where county=? and kind='a' and 交易標的 like '房地%' "
+               f"and season in ({','.join('?' * len(ss))})")
+        args = [county, *ss]
+        if district:
+            sql += " and 鄉鎮市區=?"
+            args.append(district)
+        if building_type:
+            sql += " and 建物型態 like ?"
+            args.append(f"%{building_type}%")
+        rows = c.execute(sql, args).fetchall()
+    finally:
+        c.close()
+    groups = {}
+    for r in rows:
+        if not _special(r) and r["單價"] and r["總價"] and r["建物面積"]:
+            groups.setdefault((r["建物型態"] or "未標示").split("(")[0], []).append(r)
+    stats = {}
+    for name, g in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        def med(key):
+            return statistics.median(r[key] for r in g)
+        stats[name] = {"筆數": len(g), "單價中位數_元每坪": round(med("單價") * lvr.PING),
+                       "總價中位數_元": round(med("總價")), "建物面積中位數_坪": round(med("建物面積") / lvr.PING, 1)}
+        if len(g) < FEW:
+            stats[name]["說明"] = f"樣本不足（少於 {FEW} 筆），不宜當行情"
+    return {"縣市": county, "鄉鎮市區": district, "期間": _period(rows, ss), "房價行情": stats,
+            "注意": NOTE + "單價為平台單價（含土地與建物），不可當地價；建物面積含公設與車位，總價含車位。"}
+
+
 def parcel_market(county, district, section, parcels, zoning=None, n=SEASONS):
     """基地行情。section＝段（含小段）全名；parcels＝地號字串清單。"""
     county, c = _open(county, district)

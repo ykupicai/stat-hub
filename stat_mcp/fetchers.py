@@ -1,7 +1,7 @@
 """即時查詢層：直接向各政府統計平台取數。邏輯沿用 scripts/ 內已驗證的擷取器，
 差別在於回傳結構化資料（給 MCP 工具用），而不是寫檔。
 
-政府網站憑證常缺 Subject Key Identifier，一律 verify=False。
+使用預設憑證驗證，必要時指定可信的 REQUESTS_CA_BUNDLE。
 """
 import json
 import re
@@ -12,10 +12,11 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-import urllib3
 from lxml import html as LH
 
-urllib3.disable_warnings()
+import geo
+
+import stat_http as http_client
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path(__file__).resolve().parent / ".cache"
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -23,7 +24,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 def _session(referer=None):
     s = requests.Session()
-    s.verify = False
     s.headers["User-Agent"] = "Mozilla/5.0"
     if referer:
         s.headers["Referer"] = referer
@@ -31,16 +31,7 @@ def _session(referer=None):
 
 
 def _year_match(label, years):
-    """平台年度標籤可能是民國（113年）或西元（2024），兩種都接受。"""
-    m = re.search(r"\d{3,4}", label or "")
-    if not m:
-        return False
-    v = int(m.group())
-    want = set()
-    for y in years:
-        y = int(y)
-        want |= {y, y + 1911} if y < 1000 else {y, y - 1911}
-    return v in want
+    return any(http_client.year_matches(label, y) for y in years)
 
 
 # ---------------------------------------------------------------- 01a / 06a 主計處資料庫查詢平台
@@ -51,6 +42,7 @@ if _COUNTY_CONF.exists():  # 11 各縣市主計處平台（同一套系統）
         DGBAS_HOSTS[urlparse(_v["base"]).netloc.lower()] = _c
 
 
+@geo.county_guard(lambda b: DGBAS_HOSTS.get(urlparse(b["varval_url"]).netloc.lower()), "areas")
 def dgbas_query(varval_url, years=None, areas=None):
     """嘉義／臺南主計處資料庫查詢平台（同一套系統）varval3.aspx 統計項目查詢。
     回傳 {years_available, areas_available, rows}；rows[0..1] 為表頭。"""
@@ -59,7 +51,7 @@ def dgbas_query(varval_url, years=None, areas=None):
         raise ValueError("只接受 " + "、".join(DGBAS_HOSTS) + " 的 varval3.aspx 網址（可由 stat_search 取得）")
     show = f"https://{host}/%e7%b6%b2%e9%a0%81%e8%b3%87%e6%96%99%e6%9f%a5%e8%a9%a2/ShowQuery.aspx"
     s = _session()
-    d = LH.fromstring(s.get(varval_url, timeout=60).text)
+    d = LH.fromstring(http_client.read(s, varval_url).text)
     h = {i.get("name"): (i.get("value") or "") for i in d.xpath('//input[@type="hidden"]') if i.get("name")}
     dopts = [(o.get("value"), o.text_content().strip()) for o in d.xpath('//select[@id="LBDate"]/option')]
     alist = [(a.get("target"), ((a.get("aria-label") or a.get("title") or a.text_content().strip() or a.tail or "").strip().strip("'")))  # 臺中無 aria-label，名稱在 </a> 後的文字
@@ -68,7 +60,9 @@ def dgbas_query(varval_url, years=None, areas=None):
     areas_avail = [n for _, n in alist]
     dates = [v for v, lbl in dopts if not years or _year_match(lbl, years)]
     if areas:
-        alist = [x for x in alist if any(a in x[1] for a in areas)]
+        alist = [x for x in alist if any(geo.norm(a) in geo.norm(x[1]) for a in areas)]
+    if not years_avail or not areas_avail:
+        raise ValueError("主計平台缺少年度或地區選單，請確認版型")
     if not dates or not alist:
         return {"years_available": years_avail, "areas_available": areas_avail, "rows": [],
                 "note": "年度或地區篩選後為空，請改用 years_available／areas_available 中的值"}
@@ -89,11 +83,8 @@ def dgbas_query(varval_url, years=None, areas=None):
     for n in sorted(cx):
         p += [(f"LBComplex{n}", x) for x in cx[n]]
     p.append(("goon", "查詢"))
-    r = s.post(show, data=p, headers={"Referer": varval_url}, timeout=180)
-    dd = LH.fromstring(r.text)
-    tbs = [t for t in dd.xpath("//table") if len(t.xpath(".//tr")) > 2]
-    rows = [] if not tbs else [[" ".join(c.text_content().split()) for c in tr.xpath("./td|./th")]
-                               for tr in tbs[0].xpath(".//tr")]
+    r = http_client.read(s, show, data=p, headers={"Referer": varval_url})
+    rows = http_client.table_rows(LH.fromstring(r.text), host)
     return {"years_available": years_avail, "areas_available": areas_avail, "rows": rows}
 
 
@@ -163,19 +154,38 @@ def afa_query(year, county, category, crop, season="03"):
 
 # ---------------------------------------------------------------- 05b CODiS
 def codis_monthly(station_id, refresh=False):
+    import tempfile
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", station_id):
+        raise ValueError("無效測站代碼")
     CACHE.mkdir(exist_ok=True)
+
+    def validate(j):
+        try:
+            dts = j["data"][0]["dts"]
+            if not dts or any(not re.match(r"^\d{4}-(0[1-9]|1[0-2])", dt["DataYearMonth"]) for dt in dts):
+                raise ValueError("觀測月份不完整")
+        except (IndexError, KeyError, TypeError) as exc:
+            raise ValueError("測站回應結構異常") from exc
+        return j
     f = CACHE / f"codis_{station_id}.json"
     if f.exists() and not refresh and time.time() - f.stat().st_mtime < 7 * 86400:
-        return json.loads(f.read_text(encoding="utf-8"))
+        try:
+            return validate(json.loads(f.read_text(encoding="utf-8")))
+        except (ValueError, OSError):
+            pass  # 快取損壞，重新取得並驗證後才替換
     from cwa_codis_fetch import fetch_monthly
-    j = fetch_monthly(station_id)
-    f.write_text(json.dumps(j, ensure_ascii=False), encoding="utf-8")
+    j = validate(fetch_monthly(station_id))
+    with tempfile.NamedTemporaryFile(dir=CACHE, delete=False) as tmp:
+        tmp.write(json.dumps(j, ensure_ascii=False).encode("utf-8"))
+    Path(tmp.name).replace(f)
     return j
 
 
 def climate_stats(station_id, start_year, end_year, refresh=False):
     """依原書口徑統計期間氣候表：溫度取月平均之平均、降水取中位數、日照取平均；
     全年降水＝各完整年總量之中位數。回報每月有效年數與缺測月份。"""
+    if start_year > end_year:
+        raise ValueError("起年不可晚於迄年")
     j = codis_monthly(station_id, refresh)
     rec = {}
     for dt in j["data"][0]["dts"]:
@@ -188,14 +198,17 @@ def climate_stats(station_id, start_year, end_year, refresh=False):
                        "最低溫度": at.get("MeanDailyMinimum"), "降水量": pr.get("Accumulation"),
                        "日照時數": sd.get("Total")}
     keys = ["最高溫度", "平均溫度", "最低溫度", "降水量", "日照時數"]
-    missing = [f"{y}-{m:02d}" for y in range(start_year, end_year + 1) for m in range(1, 13)
-               if not rec.get((y, m)) or rec[(y, m)]["平均溫度"] is None]
+    missing_by_key = {k: [f"{y}-{m:02d}" for y in range(start_year, end_year + 1) for m in range(1, 13)
+                          if rec.get((y, m), {}).get(k) is None] for k in keys}
+    missing = sorted(set().union(*missing_by_key.values()))
+    counts = {k: [] for k in keys}
     table = {k: [] for k in keys}
     n_years = []
     for m in range(1, 13):
         for k in keys:
             vs = [rec[(y, m)][k] for y in range(start_year, end_year + 1)
                   if rec.get((y, m)) and rec[(y, m)][k] is not None]
+            counts[k].append(len(vs))
             agg = st.median if k == "降水量" else st.mean
             table[k].append(round(agg(vs), 1) if vs else None)
         n_years.append(len([1 for y in range(start_year, end_year + 1)
@@ -209,9 +222,11 @@ def climate_stats(station_id, start_year, end_year, refresh=False):
                 tot.append(sum(vs))
         return tot
 
-    full = {"最高溫度": round(st.mean([v for v in table["最高溫度"] if v is not None]), 1),
-            "平均溫度": round(st.mean([v for v in table["平均溫度"] if v is not None]), 1),
-            "最低溫度": round(st.mean([v for v in table["最低溫度"] if v is not None]), 1),
+    def temperature(k):
+        values = [v for v in table[k] if v is not None]
+        return round(st.mean(values), 1) if values else None
+
+    full = {"最高溫度": temperature("最高溫度"), "平均溫度": temperature("平均溫度"), "最低溫度": temperature("最低溫度"),
             "降水量": round(st.median(annual("降水量")), 1) if annual("降水量") else None,
             "日照時數": round(st.mean(annual("日照時數")), 1) if annual("日照時數") else None}
     dts = j["data"][0]["dts"]
@@ -219,6 +234,7 @@ def climate_stats(station_id, start_year, end_year, refresh=False):
             "data_range": f"{dts[0]['DataYearMonth'][:7]} ~ {dts[-1]['DataYearMonth'][:7]}",
             "months": [f"{m}月" for m in range(1, 13)], "monthly": table, "annual": full,
             "years_per_month": n_years, "missing_months": missing,
+            "各指標有效年數": counts, "各指標缺測月份": missing_by_key,
             "口徑": "最高/最低溫度＝月平均最高/最低（非極端值）；降水量月值與全年皆取中位數；溫度、日照取平均"}
 
 
@@ -248,9 +264,12 @@ def _retry(fn, tries=5):
 def stat08_offices(county="嘉義縣"):
     """各縣市機關代碼不同（嘉義農業處 3007、屏東農業處 3005），從下拉選單讀一次後快取。"""
     if county not in _OFFICES:
-        d = LH.fromstring(_retry(lambda: _session().get(STAT08[county], timeout=60)).text)
+        d = LH.fromstring(http_client.read(_session(), STAT08[county], timeout=60).text)
         _OFFICES[county] = {o.get("value"): o.text_content().strip()
                             for o in d.xpath('//select[contains(@name,"ddlOffice")]/option') if o.get("value", "").isdigit()}
+    if not _OFFICES[county]:
+        del _OFFICES[county]
+        raise ValueError(f"{county} 查無機關選單，請確認平台版型")
     return _OFFICES[county]
 
 
@@ -263,8 +282,8 @@ def stat08_report_list(county="嘉義縣", office="", year=""):
     offices = stat08_offices(county)
     if office not in offices:
         raise ValueError(f"{county} 機關代碼不符，可用：{offices}")
-    m.URL, m.OFFICES = STAT08[county], offices  # 共用嘉義的擷取器（含翻頁帶篩選、混入他機關即中止的防呆）
-    return {"county": county, "office": offices[office], "rows": _retry(lambda: m.fetch_office(_session(), office, year))}
+    rows = _retry(lambda: m.fetch_office(_session(), office, year, url=STAT08[county], offices=offices))
+    return {"county": county, "office": offices[office], "rows": rows}
 
 
 
@@ -276,11 +295,21 @@ def cyhg_report_list(office="3007", year=""):
 READABLE = {".ods", ".xlsx", ".xls", ".csv", ".json"}
 
 
+def _allowed(p):
+    base = ROOT / "案件"
+    resolved = p.resolve()
+    if not resolved.is_relative_to(base) or not resolved.is_file():
+        return False
+    return not any(x.startswith((".", "不上傳", "_備份", "~$")) or "備份" in x or
+                   x in {"中山區_權屬", "中山區_私有人數API", "中山區_全量"}
+                   for x in resolved.relative_to(base).parts)
+
+
 def list_local(sub=""):
     base = ROOT / "案件"
     out = []
     for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix.lower() in READABLE | {".pdf"} and sub in str(p.relative_to(base)):
+        if p.suffix.lower() in READABLE | {".pdf"} and sub in str(p.relative_to(base)) and _allowed(p):
             out.append({"path": str(p.relative_to(ROOT)).replace("\\", "/"), "size": p.stat().st_size})
     return out
 
@@ -288,8 +317,8 @@ def list_local(sub=""):
 def read_local(path, sheet=None, max_rows=200):
     import pandas as pd
     p = (ROOT / path).resolve()
-    if ROOT not in p.parents or not p.is_file():
-        raise ValueError("路徑必須是 repo 內既有檔案（先用 stat_list_local_files 查）")
+    if not _allowed(p) or p.suffix.lower() not in READABLE:
+        raise ValueError("只允許讀取案件內已歸檔的試算表、CSV 或 JSON")
     ext = p.suffix.lower()
     if ext == ".json":
         txt = p.read_text(encoding="utf-8")

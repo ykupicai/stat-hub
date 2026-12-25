@@ -7,10 +7,9 @@ DOM 結構：div#TMenu > ul > li.isFolder(大類) > ul > li.isFolder(報表) > u
 用法：
     python dgbas_tree.py https://tainan.dgbas.gov.tw/DgbasWeb/ 28 目錄_統計年報
 """
-import sys, io, json, requests, urllib3
+import sys, io, json, requests
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 from lxml import html as LH
-urllib3.disable_warnings()
 
 
 def txt(el):
@@ -34,7 +33,7 @@ def walk(ul, base):
 
 
 def fetch_tree(base, cate_no):
-    s = requests.Session(); s.verify = False
+    s = requests.Session()
     s.headers['User-Agent'] = 'Mozilla/5.0'
     r = s.get(f"{base}statfile2.aspx?Mode=3&CateNo={cate_no}", timeout=120)
     r.raise_for_status()

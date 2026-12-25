@@ -57,6 +57,8 @@ def season_key(s):
 # ---------------------------------------------------------------- 各來源
 def check_lvr():
     remote = lvr.seasons()
+    if not remote:
+        raise ValueError("實價登錄無季別，無法判斷更新")
     with ro(LVR_DB) as c:
         have = sorted((r[0] for r in c.execute("select season from lvr_seasons")), key=season_key)
     latest_local = have[-1] if have else None
@@ -108,8 +110,12 @@ def check_agrstat():
     out = []
     for dsid, y in rows:
         q = dsid.split(":", 1)[1]
-        _, _, years, _ = harvest._agr_form(s, q)
-        last = int(years[-1]) if years else None
+        try:
+            _, _, years, _ = harvest._agr_form(s, q)
+            last = max(map(int, years))
+        except Exception as exc:
+            out.append({"失敗": f"02 {q} 偵測失敗或無年度：{exc}"})
+            continue
         out.append({"來源": f"02 農業部 {q}", "網站最新": last, "本機最新": y,
                     "可更新": [last] if last and y and last > y else [], "備註": ""})
         time.sleep(0.5)
@@ -117,6 +123,8 @@ def check_agrstat():
 
 
 def _year_result(name, remote, have, note=""):
+    if not remote:
+        raise ValueError(f"{name} 無年度，無法判斷更新")
     latest_local = max(have) if have else None
     new = [y for y in remote if latest_local is None or y > latest_local]
     return {"來源": name, "網站最新": max(remote) if remote else "?", "本機最新": latest_local or "無",
@@ -132,7 +140,11 @@ def main():
     for fn in (check_lvr, check_fa, check_tainan, check_pingtung, check_agrstat):
         try:
             r = fn()
-            rows.extend(r if isinstance(r, list) else [r])
+            for item in r if isinstance(r, list) else [r]:
+                if "失敗" in item:
+                    errors.append(item["失敗"])
+                else:
+                    rows.append(item)
         except Exception as e:  # noqa: BLE001  單一來源失敗不影響其他來源
             errors.append(f"{fn.__name__}：{type(e).__name__} {str(e)[:150]}")
     upd = [r for r in rows if r["可更新"]]
@@ -149,7 +161,7 @@ def main():
     print(text)
     if a.out:
         Path(a.out).write_text(text + "\n", encoding="utf-8")
-    return 0 if len(errors) < 5 else 1
+    return (2 if rows else 1) if errors else 0
 
 
 if __name__ == "__main__":

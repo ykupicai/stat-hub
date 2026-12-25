@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """嘉義縣政府資料庫查詢平台（主計處）資料擷取器"""
-import requests, urllib3, sys, json
+import requests, sys, json
 from lxml import html as LH
-urllib3.disable_warnings()
 BASE='https://cyhg.dgbas.gov.tw/dgbasweb/'
 SHOW='https://cyhg.dgbas.gov.tw/%e7%b6%b2%e9%a0%81%e8%b3%87%e6%96%99%e6%9f%a5%e8%a9%a2/ShowQuery.aspx'
 
 def fetch(varval_url, years=None, areas=None):
-    s=requests.Session(); s.verify=False; s.headers['User-Agent']='Mozilla/5.0'
+    s=requests.Session(); s.headers['User-Agent']='Mozilla/5.0'
     d=LH.fromstring(s.get(varval_url,timeout=60).text)
     h={i.get('name'):(i.get('value') or '') for i in d.xpath('//input[@type="hidden"]') if i.get('name')}
     dates=[o.get('value') for o in d.xpath('//select[@id="LBDate"]/option')]

@@ -24,9 +24,9 @@ from datetime import datetime
 from pathlib import Path
 
 import requests
-import urllib3
 
-urllib3.disable_warnings()
+import geo
+
 B = "https://plvr.land.moi.gov.tw/"
 ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "資料庫" / "lvr.sqlite"
@@ -43,7 +43,6 @@ COLS = ["season", "county", "kind", "編號", "鄉鎮市區", "交易標的", "�
 
 def _session():
     s = requests.Session()
-    s.verify = False
     s.headers["User-Agent"] = "Mozilla/5.0"
     return s
 
@@ -92,13 +91,29 @@ def _int(v):
 
 
 def harvest(season, force=False, counties=None, need_build=False):
+    if not re.fullmatch(r"[0-9]{3}S[1-4]", season):
+        raise ValueError("無效季別")
+    if counties is not None:
+        counties = sorted(set(map(geo.norm, counties)))
+        if not counties or set(counties) - set(geo.COUNTIES):
+            raise ValueError("無效縣市")
+    c = _db()
+    try:
+        with c:
+            return _load_season(c, season, force, counties, need_build)
+    finally:
+        c.close()
+
+
+def _load_season(c, season, force, counties, need_build):
     """下載一季全國 CSV 包並入 lvr.sqlite（同編號覆寫）。回傳 {season, rows, period}。
     counties：只入這些縣市（None＝全國）；已入庫且範圍涵蓋就略過。need_build：要求已有建物明細（lvr_build）。
     原始 zip 已在 資料庫/原始檔/12-實價登錄/ 者直接讀本機，不重抓。"""
-    c = _db()
+    c.execute("CREATE TABLE IF NOT EXISTS verified_lvr(season TEXT PRIMARY KEY, sha TEXT)")
+    verified = c.execute("SELECT 1 FROM verified_lvr v JOIN lvr_seasons s USING(season) WHERE season=? AND v.sha=s.sha256", (season,)).fetchone()
     row = c.execute("select rows, period, scope, has_build from lvr_seasons where season=?", (season,)).fetchone()
-    old_scope = (row[2] or "ALL") if row else ""
-    if not force and row:
+    old_scope = row[2] if row and verified else ""
+    if not force and row and verified:
         covered = old_scope == "ALL" or (counties and set(counties) <= set(old_scope.split(",")))
         if covered and (not need_build or row[3]):
             return {"season": season, "rows": row[0], "period": row[1], "cached": True}
@@ -120,23 +135,43 @@ def harvest(season, force=False, counties=None, need_build=False):
             raise RuntimeError(f"{season} 下載失敗")
         content = r.content
         RAW.mkdir(parents=True, exist_ok=True)
-        local.write_bytes(content)
+        # 驗證清冊與檔案後才保留下載結果。
     # 範圍只升不降；舊紀錄的 ALL 沒有建物明細，改以本次縣市為準（保守：其他縣市日後再查時由本機 zip 重入，不重抓）
-    scope = "ALL" if counties is None else ",".join(sorted(set(counties) | (set(old_scope.split(",")) if row and old_scope != "ALL" else set())))
+    digest = hashlib.sha256(content).hexdigest()
+    if not c.execute("SELECT 1 FROM verified_lvr WHERE season=? AND sha=?", (season, digest)).fetchone():
+        old_scope = ""
     z = zipfile.ZipFile(io.BytesIO(content))
     names = set(z.namelist())
     county = {}
-    if "manifest.csv" in names:
-        for row in csv.reader(io.StringIO(z.read("manifest.csv").decode("utf-8-sig"))):
-            m = re.match(r"([a-z])_lvr_land_[abc]\.csv$", row[0] or "")
-            if m and len(row) > 2:
-                county[m.group(1)] = re.sub(r"(不動產買賣|預售屋買賣|不動產租賃)$", "", row[2])
+    if "manifest.csv" not in names:
+        raise ValueError(f"{season} 缺 manifest.csv")
+    declared = set()
+    for entry in csv.reader(io.StringIO(z.read("manifest.csv").decode("utf-8-sig"))):
+        if not entry or not re.fullmatch(r"[a-z]_lvr_land_[abc](_land|_build)?\.csv", entry[0]):
+            continue
+        declared.add(entry[0])
+        if len(entry) < 3:
+            raise ValueError(f"{season} 清冊欄位不足")
+        if re.fullmatch(r"[a-z]_lvr_land_[abc]\.csv", entry[0]):
+            label = geo.norm(re.sub(r"(不動產買賣|預售屋買賣|不動產租賃)$", "", entry[2].strip()))
+            if label not in geo.COUNTIES or county.setdefault(entry[0][0], label) != label:
+                raise ValueError(f"{season} manifest 縣市無法核對")
+    actual = {n for n in names if re.fullmatch(r"[a-z]_lvr_land_[abc](_land|_build)?\.csv", n)}
+    if not county or declared != actual or any(re.sub(r"_(land|build)\.csv$", ".csv", n) not in declared for n in declared):
+        raise ValueError(f"{season} 清冊、主檔或明細缺件")
+    requested = set(counties or county.values())
+    if requested - set(county.values()):
+        raise ValueError(f"{season} 清冊無指定縣市")
+    previous = set(geo.COUNTIES) if old_scope == "ALL" else set(filter(None, old_scope.split(",")))
+    covered = previous | requested
+    scope = "ALL" if covered == set(geo.COUNTIES) else ",".join(sorted(covered))
+    buildings = set()
     period = ""
     if "build_time.xml" in names:
         m = re.search(r"<lvr_time>(.*?)</lvr_time>", z.read("build_time.xml").decode("utf-8", "replace"), re.S)
         period = m.group(1).strip() if m else ""
     n = 0
-    for name in sorted(names):
+    for name in sorted(declared):
         m = re.match(r"([a-z])_lvr_land_([abc])(_land|_build)?\.csv$", name)
         if not m:
             continue
@@ -144,10 +179,14 @@ def harvest(season, force=False, counties=None, need_build=False):
         land = sub == "_land"
         if counties and county.get(cc, cc) not in counties:
             continue
-        rows = list(csv.reader(io.StringIO(z.read(name).decode("utf-8-sig", "replace"))))
-        if len(rows) < 3:
-            continue
-        head, body = rows[0], rows[2:]  # 第 2 列為英文欄名
+        rows = list(csv.reader(io.StringIO(z.read(name).decode("utf-8-sig"))))
+        if len(rows) < 2 or "編號" not in rows[0]:
+            raise ValueError(f"{season} {name} 缺少表頭或編號")
+        head, body = rows[0], [x for x in rows[2:] if any(x)]
+        if sub and any(len(x) < 7 or not x[0] for x in body):
+            raise ValueError(f"{season} {name} 明細欄位不足")
+        if sub == "_build":
+            buildings.add(county[cc])
         if sub == "_build":
             c.executemany("delete from lvr_build where kind=? and 編號=?", {(kind, x[0]) for x in body if x})
             c.executemany("insert into lvr_build values(?,?,?,?,?,?,?,?,?,?)",
@@ -161,6 +200,8 @@ def harvest(season, force=False, counties=None, need_build=False):
                            for x in body if len(x) >= 7])
             continue
         H = {h: i for i, h in enumerate(head)}
+        if "鄉鎮市區" not in H or not {"交易年月日", "租賃年月日"}.intersection(H):
+            raise ValueError(f"{season} {name} 主檔欄位不符")
 
         def g(row, *keys):
             for k in keys:
@@ -170,11 +211,11 @@ def harvest(season, force=False, counties=None, need_build=False):
         recs = []
         for x in body:
             if not x or not g(x, "編號"):
-                continue
+                raise ValueError(f"{season} {name} 主檔缺編號")
             used = {"鄉鎮市區", "交易標的", "土地位置建物門牌", "土地移轉總面積平方公尺", "土地面積平方公尺", "都市土地使用分區",
                     "非都市土地使用分區", "非都市土地使用編定", "交易年月日", "租賃年月日", "交易筆棟數", "租賃筆棟數", "建物型態",
                     "主要用途", "建物移轉總面積平方公尺", "建物總面積平方公尺", "總價元", "總額元", "單價元平方公尺", "備註", "編號"}
-            extra = {h: x[i] for h, i in H.items() if h not in used and i < len(x) and x[i] not in ("", "0", "0.0")}
+            extra = {h: x[i] for h, i in H.items() if h not in used and i < len(x) and x[i] != ""}
             recs.append((season, county.get(cc, cc), kind, g(x, "編號"), g(x, "鄉鎮市區"), g(x, "交易標的"), g(x, "土地位置建物門牌"),
                          _num(g(x, "土地移轉總面積平方公尺", "土地面積平方公尺")), g(x, "都市土地使用分區"), g(x, "非都市土地使用分區"),
                          g(x, "非都市土地使用編定"), _int(g(x, "交易年月日", "租賃年月日")), g(x, "交易筆棟數", "租賃筆棟數"),
@@ -183,10 +224,19 @@ def harvest(season, force=False, counties=None, need_build=False):
                          json.dumps(extra, ensure_ascii=False) if extra else ""))
         c.executemany(f"insert or replace into lvr_tx values({','.join('?' * len(COLS))})", recs)
         n += len(recs)
+    if need_build and requested - buildings:
+        raise ValueError(f"{season} 缺建物明細：{sorted(requested - buildings)}")
+    has_build = requested <= buildings and (not previous - requested or bool(row and row[3]))
+    n = c.execute("SELECT count(*) FROM lvr_tx WHERE season=?", (season,)).fetchone()[0]
+    if not local.exists() or local.stat().st_size <= 1000:
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=RAW, delete=False) as tmp:
+            tmp.write(content)
+        Path(tmp.name).replace(local)
+    c.execute("INSERT OR REPLACE INTO verified_lvr VALUES(?,?)", (season, digest))
     c.execute("insert or replace into lvr_seasons values(?,?,?,?,?,?,?,?)",
               (season, datetime.now().isoformat(timespec="seconds"), hashlib.sha256(content).hexdigest(), len(content),
-               n, period, scope, 1))
-    c.commit()
+               n, period, scope, int(has_build)))
     return {"season": season, "rows": n, "period": period, "cached": False}
 
 
@@ -194,9 +244,13 @@ def seasons_for(date_from, date_to):
     """交易日期區間（民國 yyymm 或 yyy）→ 需要的季別：登記期間與 [起, 迄＋6 個月] 重疊者。"""
     def ym(v, end=False):
         v = str(v)
-        return (int(v[:3]), int(v[3:5])) if len(v) >= 5 else (int(v), 12 if end else 1)
+        if not re.fullmatch(r"\d{3}(?:0[1-9]|1[0-2])?", v):
+            raise ValueError("交易日期請用民國 yyy 或 yyymm")
+        return (int(v[:3]), int(v[3:5])) if len(v) == 5 else (int(v), 12 if end else 1)
     y0, m0 = ym(date_from)
     y1, m1 = ym(date_to, True)
+    if (y0, m0) > (y1, m1):
+        raise ValueError("交易日期起日不可晚於迄日")
     lo, hi = y0 * 12 + m0, y1 * 12 + m1 + 6
     out = []
     for ss in seasons():
@@ -207,6 +261,23 @@ def seasons_for(date_from, date_to):
     return out
 
 
+def rent_summary(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["extra"].get("出租型態") or "（未填）", []).append(row)
+    result = {}
+    for group, sample in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        stats = {"筆數": len(sample)}
+        for key, label, factor in (("總價", "月租金中位數_元", 1), ("建物面積", "建物面積中位數_坪", 1 / PING),
+                                   ("單價", "單價中位數_元每坪", PING)):
+            values = [x[key] for x in sample if x[key] is not None]
+            stats[key + "有效筆數"] = len(values)
+            stats[label] = round(statistics.median(values) * factor, 1 if key == "建物面積" else None) if values else None
+        result[group] = stats
+    return result
+
+
+@geo.county_guard(lambda b: geo.norm(b["county"]), "district", fields=("county", "鄉鎮市區"))
 def query(county, district=None, kind="買賣", target=None, zoning=None, date_from=None, date_to=None,
           season_list=None, exclude_special=True, limit=50, building_type=None, main_use=None,
           rent_type=None, rooms=None, furnished=None, elevator=None, rent_service=None):
@@ -215,19 +286,24 @@ def query(county, district=None, kind="買賣", target=None, zoning=None, date_f
     rooms 房數：整數或 "3+"／"1-2"；以下僅租賃：rent_type 出租型態片段（整棟(戶)、獨立套房、分租套房、分層分租…）、
     furnished／elevator 有無附傢俱／電梯（True/False）、rent_service 租賃住宅服務片段（社會住宅、代管、包租、一般）。"""
     k = KIND_BY_NAME.get(kind, kind)
+    county = geo.norm(county)
+    if bool(date_from) != bool(date_to):
+        raise ValueError("交易日期請同時指定起日與迄日")
     if season_list:
         ss = list(season_list)
     elif date_from or date_to:
-        ss = seasons_for(date_from or date_to, date_to or date_from)
+        ss = seasons_for(date_from, date_to)
     else:
         ss = seasons()[-4:]
-    loaded = [harvest(x, counties=[county.replace("台", "臺")]) for x in ss]
+    if not ss:
+        raise ValueError("找不到符合期間的可用季別")
+    loaded = [harvest(x, counties=[county]) for x in ss]
     c = _db()
     sql = "select * from lvr_tx where county=? and kind=?"
     args = [county.replace("台", "臺"), k]
     if district:
-        sql += " and 鄉鎮市區 like ?"
-        args.append(f"%{district}%")
+        sql += " and replace(鄉鎮市區,'台','臺') like ?"
+        args.append(f"%{geo.norm(district)}%")
     if target:  # 「土地」「建物」「車位」精確比對（否則「土地」會吃到「房地(土地+建物)」）；「房地」等片段用模糊比對
         exact = target in ("土地", "建物", "車位", "房地(土地+建物)", "房地(土地+建物)+車位", "租賃房屋", "租賃土地")
         sql += " and 交易標的 = ?" if exact else " and 交易標的 like ?"
@@ -256,13 +332,15 @@ def query(county, district=None, kind="買賣", target=None, zoning=None, date_f
         r["extra"] = json.loads(r["extra"]) if r["extra"] else {}
 
     def yn(v, want):  # 有／無 欄位
-        return want is None or (v == "有") == bool(want)
+        return want is None or v == ("有" if want else "無")
 
     def room_ok(v):
         if rooms in (None, ""):
             return True
         try:
-            n = int(v or 0)
+            if v is None:
+                return False
+            n = int(v)
         except ValueError:
             return False
         s = str(rooms).strip()
@@ -281,12 +359,12 @@ def query(county, district=None, kind="買賣", target=None, zoning=None, date_f
     sp_ids = {r["編號"] for r in special}
     use = [r for r in rows if r["編號"] not in sp_ids] if exclude_special else rows
     def unit(r):  # 單價欄空白的純土地交易以 總價÷土地移轉面積 補算
-        if r["單價"]:
+        if r["單價"] is not None:
             return r["單價"]
         if (r["交易標的"] or "") == "土地" and r["總價"] and r["土地面積"]:
             return r["總價"] / r["土地面積"]
         return None
-    prices = sorted(v for v in map(unit, use) if v)
+    prices = sorted(v for v in map(unit, use) if v is not None)
 
     def summ(v):
         if not v:
@@ -294,16 +372,7 @@ def query(county, district=None, kind="買賣", target=None, zoning=None, date_f
         q = statistics.quantiles(v, n=4) if len(v) >= 4 else [v[0], statistics.median(v), v[-1]]
         return {"筆數": len(v), "中位數_元每平方公尺": round(statistics.median(v)), "中位數_元每坪": round(statistics.median(v) * PING),
                 "平均_元每平方公尺": round(statistics.mean(v)), "P25": round(q[0]), "P75": round(q[-1])}
-    breakdown = None
-    if k == "c":  # 租賃：依出租型態分組，附月租金中位數（單價混合套房與整戶意義不大）
-        groups = {}
-        for r in use:
-            groups.setdefault(r["extra"].get("出租型態") or "（未填）", []).append(r)
-        breakdown = {g: {"筆數": len(v),
-                         "月租金中位數_元": round(statistics.median([x["總價"] for x in v if x["總價"]] or [0])),
-                         "建物面積中位數_坪": round(statistics.median([x["建物面積"] for x in v if x["建物面積"]] or [0]) / PING, 1),
-                         "單價中位數_元每坪": round(statistics.median([x["單價"] for x in v if x["單價"]] or [0]) * PING)}
-                     for g, v in sorted(groups.items(), key=lambda kv: -len(kv[1]))}
+    breakdown = rent_summary(use) if k == "c" else None
     ids = [r["編號"] for r in rows[:limit]]
     lands = {}
     if ids:
@@ -312,6 +381,7 @@ def query(county, district=None, kind="買賣", target=None, zoning=None, date_f
             lands.setdefault(x[0], []).append(dict(zip(["土地位置", "地號", "面積", "使用分區或編定", "持分分母", "持分分子", "移轉情形"], x[1:])))
     for r in rows[:limit]:
         r["土地明細"] = lands.get(r["編號"], [])
+    c.close()
     return {"條件": {"縣市": county, "鄉鎮市區": district, "類別": KINDS[k], "交易標的": target, "使用分區關鍵字": zoning,
                      "交易日期": f"{date_from or ''}~{date_to or ''}", "季別": ss, "排除特殊交易": exclude_special,
                      "建物型態": building_type, "主要用途": main_use, "房數": rooms, "出租型態": rent_type,

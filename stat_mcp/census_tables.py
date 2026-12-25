@@ -23,13 +23,11 @@ from pathlib import Path
 from urllib.parse import urljoin, parse_qs, urlparse
 
 import requests
-import urllib3
 from lxml import html as LH
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import store  # noqa: E402
 
-urllib3.disable_warnings()
 SITE = "https://www.stat.gov.tw/"
 CENSUS = {"人口及住宅普查": ("2755", "11065"), "工業及服務業普查": ("2740", "11059"), "農林漁牧業普查": ("2763", "11069")}
 OUT = Path(__file__).resolve().parent.parent / "資料庫" / "09_主計總處_三大普查動態查詢" / "統計表結構.json"
@@ -38,7 +36,6 @@ EXT = (".ods", ".xlsx", ".xls", ".pdf")
 
 def _session():
     s = requests.Session()
-    s.verify = False
     s.headers["User-Agent"] = "Mozilla/5.0"
     return s
 
@@ -182,10 +179,10 @@ def list_tables(census, year, part="", query=""):
     return out
 
 
-def harvest(census, year, part="", query="", max_tables=60):
+def harvest(census, year, part="", query="", max_tables=60, *, pending=None):
     """下載並入庫符合條件的統計表（優先 ODS，其次 XLSX、XLS；PDF 不入庫）。"""
     cname = _census_name(census)
-    tabs = list_tables(cname, year, part, query)
+    tabs = list_tables(cname, year, part, query) if pending is None else pending
     if not tabs:
         raise ValueError("沒有符合的統計表；用 stat_search 或 list_tables 查表名")
     if len(tabs) > max_tables:
@@ -199,23 +196,35 @@ def harvest(census, year, part="", query="", max_tables=60):
             res.append({"table": t["table"], "note": "只有 PDF，未入庫"})
             continue
         sub = t["sub"]
-        dest = None
-        for f in cands:  # 有些年度的 ODS 連結回傳的不是有效檔（105 工商），依序改抓 XLSX／XLS
-            r = s.get(f["url"], timeout=180)
-            is_zip, is_ole = r.content[:4] == b"PK\x03\x04", r.content[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-            if r.ok and (is_zip or is_ole):
-                # 副檔名可能不實（105 工商「.ods」其實是 OLE 格式 xls）→ 依內容決定讀取器
-                title = re.sub(r"\.(ods|xlsx|xls)$", ".xls", f["title"], flags=re.I) if is_ole else f["title"]
-                dest = store.RAW_DIR / "普查統計表" / cname / str(year) / sub / title
+        import tempfile
+        errors = []
+        for f in cands:
+            tmp = None
+            try:
+                r = s.get(f["url"], timeout=180)
+                r.raise_for_status()
+                ext = ".xls" if r.content.startswith(bytes.fromhex("d0cf11e0a1b11ae1")) else Path(f["title"]).suffix.lower()
+                dest = store.RAW_DIR / "普查統計表" / cname / str(year) / sub / Path(f["title"]).with_suffix(ext).name
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(r.content)
+                with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=ext, delete=False) as stream:
+                    tmp = Path(stream.name)
+                    stream.write(r.content)
+                sheets = store.read_workbook(tmp)
+                if not any(grid for _, grid in sheets):
+                    raise ValueError("空白表")
+                tmp.replace(dest)
                 break
-        if dest is None:
-            res.append({"table": t["table"], "note": "各格式下載皆非有效試算表"})
+            except Exception as exc:
+                errors.append(f"{f['title']}：{type(exc).__name__} {str(exc)[:80]}")
+            finally:
+                if tmp:
+                    tmp.unlink(missing_ok=True)
+        else:
+            res.append({"table": t["table"], "error": errors})
             continue
         dsid = f"censustab:{cname}:{year}:{sub}:{t['table']}"
         sv = store.save_dataset(con, dsid, "09t", f"{year}年{cname} {sub} {t['table']}", int(year), f["url"], dest,
-                                store.read_workbook(dest), note=t["path"])
+                                sheets, note=t["path"])
         res.append({"dataset_id": dsid, "sheets": sv["sheets"], "facts": sv["facts"]})
         time.sleep(0.3)
     con.close()

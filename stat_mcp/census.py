@@ -18,9 +18,7 @@ import urllib.parse
 from pathlib import Path
 
 import requests
-import urllib3
 
-urllib3.disable_warnings()
 BASE = "https://dtable.dgbas.gov.tw/censuall/"
 MAIN = BASE + "webMain.aspx?sys=210&x=2098&funid=advqry"
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,7 +29,6 @@ KIND = {1: "人口及住宅普查", 2: "農林漁牧業普查", 3: "工業及服
 
 def _session():
     s = requests.Session()
-    s.verify = False
     s.headers["User-Agent"] = "Mozilla/5.0"
     return s
 

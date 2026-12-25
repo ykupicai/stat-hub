@@ -20,13 +20,11 @@ from pathlib import Path
 from urllib.parse import urljoin, unquote
 
 import requests
-import urllib3
 from lxml import html as LH
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import store  # noqa: E402
 
-urllib3.disable_warnings()
 MAIN = "https://pthg.dgbas.gov.tw/STATWeb/Page/BookCatalog_Main.aspx"
 RECORD = "https://pthg.dgbas.gov.tw/STATWeb/Page/BookCatalog_Record.aspx?rbno=4&orgno=3001&bookname=屏東縣統計年報&uid=57"
 REL = store.ROOT / "資料庫" / "索引" / "年報結構.json"
@@ -39,7 +37,6 @@ DOCS_SQL = """CREATE TABLE IF NOT EXISTS docs(
 
 def _session():
     s = requests.Session()
-    s.verify = False
     s.headers["User-Agent"] = "Mozilla/5.0"
     return s
 

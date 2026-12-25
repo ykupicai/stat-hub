@@ -4,9 +4,8 @@
 以「製表機關」逐一查詢並翻頁，收集 (機關, 表號, 表名, 資料時間) 清冊。
 表名輸入框有 watermark extender，不要帶關鍵字查；用機關拉全清單再自己過濾。
 """
-import sys, io, re, json, time, requests, urllib3
+import sys, io, re, json, time, requests
 from lxml import html as LH
-urllib3.disable_warnings()
 
 URL = "https://cyhg.dgbas.gov.tw/statweb/Page/stat08.aspx"
 PFX = "ctl00$ContentPlaceHolder1$"
@@ -45,7 +44,7 @@ def parse(doc):
     return out, sorted(pages)
 
 
-def fetch_office(s, code, year="", sleep=0.3, max_pages=40):
+def fetch_office(s, code, year="", sleep=0.3, max_pages=40, *, url=URL, offices=OFFICES):
     """查某機關某年度的報表清冊，翻完所有頁。
 
     ⚠ 翻頁 POST 必須把 ddlYear/ddlPeriod/ddlOffice/textbox* 一起帶上。
@@ -54,11 +53,17 @@ def fetch_office(s, code, year="", sleep=0.3, max_pages=40):
     """
     sel = {PFX + "ddlYear": year, PFX + "ddlPeriod": "請選擇週期",
            PFX + "ddlOffice": code, PFX + "textboxRPTNo": "", PFX + "textboxRPTNM": ""}
-    doc = LH.fromstring(s.get(URL, timeout=60).text)
+    def page(response):
+        response.raise_for_status()
+        return LH.fromstring(response.text)
+
+    doc = page(s.get(url, timeout=60))
     form = hidden(doc); form.update(sel)
     form[PFX + "buttonSearch"] = "查詢"
-    doc = LH.fromstring(s.post(URL, data=form, timeout=90).text)
+    doc = page(s.post(url, data=form, timeout=90))
     rows, pages = parse(doc)
+    if any(r["office"] != offices[code] for r in rows):
+        raise RuntimeError("第1頁篩選失效，混入其他機關")
     seen = {(r['no'], r['period']) for r in rows}
     done = {1}
     while len(done) < max_pages:
@@ -68,10 +73,10 @@ def fetch_office(s, code, year="", sleep=0.3, max_pages=40):
         num, tgt, arg = nxt[0]
         form = hidden(doc); form.update(sel)          # ← 關鍵：翻頁也要帶篩選條件
         form.update({"__EVENTTARGET": tgt, "__EVENTARGUMENT": arg})
-        doc = LH.fromstring(s.post(URL, data=form, timeout=90).text)
+        doc = page(s.post(url, data=form, timeout=90))
         more, pages = parse(doc)
         done.add(num)
-        bad = [r for r in more if r['office'] != OFFICES.get(code, '')]
+        bad = [r for r in more if r["office"] != offices[code]]
         if bad:
             raise RuntimeError(f"第{num}頁篩選失效，混入其他機關：{sorted({r['office'] for r in bad})}")
         for r in more:
@@ -84,7 +89,7 @@ def fetch_office(s, code, year="", sleep=0.3, max_pages=40):
 if __name__ == '__main__':
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
     codes = sys.argv[1:] or list(OFFICES)
-    s = requests.Session(); s.verify = False
+    s = requests.Session()
     s.headers['User-Agent'] = 'Mozilla/5.0'
     all_rows = []
     for c in codes:

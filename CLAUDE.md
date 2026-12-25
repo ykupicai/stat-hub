@@ -25,7 +25,7 @@
    改動前先用原書既有數字反推驗證算法一致。
 4. **不覆寫原始 docx**，另存日期版新檔；改寫用「錨定索引＋內容比對」的腳本，
    對不上就中止（見 `scripts/patch_docx_嘉義農再_114年.py` 的 `chk()`）。
-5. 政府網站憑證常缺 Subject Key Identifier，`requests` 要 `verify=False`。
+5. 政府網站須驗證 TLS 憑證。必要時用 REQUESTS_CA_BUNDLE 指向已核准的 CA 檔，遇憑證錯誤應回報站名。
 6. Windows 中文路徑的檔案操作一律用 PowerShell，不要用 Bash 的 cp/mv。
 7. **成果 docx 若使用者已手改過，只能原地修補、不可從原始檔重跑舊腳本**（會蓋掉手改）。
    原地修補的腳本要先自動備份（見 `scripts/patch_docx_嘉義農再_表2-14_2-15.py`）。
@@ -49,10 +49,10 @@
 
 | 類 | 工具 | 用途 |
 |---|---|---|
-| 找 | `stat_search` | 關鍵字同時查主題、案件用表、地雷、來源、3,324 個目錄細項 |
+| 找 | `stat_search` | 關鍵字同時查主題、案件用表、地雷、來源、全部目錄細項（數量以 index.py 自檢為準） |
 | 找 | `stat_topic` / `stat_case_usage` / `stat_pitfalls` | 主題速查／兩案用表／口徑地雷 |
 | 看 | `stat_get_source` | 來源規格＋操作說明.md 全文 |
-| 拉 | `stat_query_dgbas` | 嘉義（01a）／臺南（06a）主計處平台 varval3 即時查詢 |
+| 拉 | `stat_query_dgbas` | 嘉義（01a）、臺南（06a）、屏東（10a）與縣市平台設定檔中的主計處平台 varval3 即時查詢 |
 | 拉 | `stat_afa_crops` / `stat_query_afa` | 農糧署鄉鎮×作物 |
 | 拉 | `stat_climate` | CODiS 測站逐月 → 期間氣候表（快取 7 天於 `stat_mcp/.cache/`） |
 | 拉 | `stat_cyhg_reports` | 嘉義公務統計報表清冊（表號／期別） |
@@ -102,6 +102,20 @@
   AB01 嘉義縣 114 年 73,087.21／實際耕作 72,956.26／長期休閒 130.95、漁業署嘉義縣 114 年總計 6,407.57／休養 122.77 皆與取數紀錄相符。
 - ⚠ Windows 上 `pandas` 必須在 `mcp.run()` 前 import，否則服務中首次 import 會卡死（server.py 開頭已處理）。
 - 自我檢查：`python stat_mcp/index.py` 印出各來源項目數。
+### 「取對縣市」檢查（2026-12-01 新增）
+
+- `stat_mcp/geo.py`＋名冊 `資料庫/索引/行政區.json`（22 縣市 368 鄉鎮市區，現行名稱；由 `scripts/build_行政區名冊.py` 依內政部鄉鎮市區界產生）。
+- **事前檢查**（拒絕＝丟 ValueError／回「縣市檢查未通過」）：縣市名與資料來源不符；縣市片段對到多個縣市（嘉義、新竹）；行政區不屬於該縣市；
+  沒指定縣市而行政區重名（東區、中正區…）；非現行縣市全名的 county。台／臺通用。歷史名稱當地區詞只提示，指定 county 須用現行縣市全名。
+- **事後驗證**：取回資料含其他縣市名稱或不屬於該縣市的行政區標籤 → `result["縣市檢查"]["結論"]="警告"`＋`外縣市標籤`。
+- 掛載位置：`@geo.county_guard(...)` 裝飾 `fetchers.dgbas_query`（縣市由網址主機決定）、`ntpc/kcg/tyc/tpe.query`、`hcc.fetch`、`lvr.query`；
+  `server.py` 的 `_area_gate`／`_attach_check` 掛在 `stat_db_find`、`stat_fetch`、`stat_census_query`、`stat_census_tables`、`stat_pingtung_yearbook`。
+- **限制**：「通過」只代表地區名稱沒有衝突，不保證數字口徑正確（各縣市同名表欄位、四捨五入、含不含休耕可能不同）；
+  資料庫 `facts.area` 仍是解析器推定；村里、地區別等非行政區名稱不會被驗證。
+- **回測**：`python scripts/test_county_integrity.py`（約 1～3 分鐘，34 項：已知數字＋正反向測試；`--offline` 只跑名冊與邏輯）。
+  已知數字：彰化 114 耕地 60,829.35、臺中 113 45,698.22、新北 113 22,417.16、高雄 114 46,811、臺北農牧戶 109 年底 9,033、桃園 113 30,263.82、
+  新竹市 114 2,201.18、農業部 AB01 嘉義縣 114 73,087.21、漁業署嘉義縣 114 6,407.57。**新增縣市模組時要掛 county_guard，並在測試加一筆已知數字。**
+
 ### 來源 09 三大普查動態查詢（2026-10-07 新增）
 
 - `stat_mcp/census.py`：主頁內嵌 `gfld`／`gcode1`／`clsfld` 解析成 `資料庫/09_主計總處_三大普查動態查詢/結構.json`＋`目錄.md`（342 統計項、351 複分類）；
@@ -231,3 +245,10 @@
   要更新只能等 114 年統計年報或直接向嘉義縣農業處索取。
 
 
+
+## 2026-12-19 離線回測與相容性
+
+- 執行 python -B -X utf8 scripts/test_statdb_offline.py 與 python -B -X utf8 scripts/test_county_integrity.py --offline。前者使用專案依賴和暫存資料，後者只驗名冊。線上測試跳過基準時結束碼 2。
+- 縣市檢查區分未驗證、抽查通過、通過、警告與拒絕。查無命中不得改查全選。日期需同時指定起訖。租賃缺值保留空值。
+- 既有實價季別首次使用需由本機 ZIP 重驗，缺檔才會連網。舊漁業分包無完成紀錄時首次使用會重抓。正式資料未批次重算。快照先在目的資料夾驗證再替換，保留 stat.sqlite.bak。
+- check_updates.py 部分失敗回 2，全部失敗回 1。收到非零狀態應查明失敗來源。

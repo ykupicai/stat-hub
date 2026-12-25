@@ -5,7 +5,9 @@
   1. 建物屋齡（地政局 BuildStat_Fage，2026 基準）：地號面（7 級）＋行政區外框與標註
   2. 成交時屋齡平均（實價登錄 105～114 年）：行政區分層設色（分位數 5 級）
 用法（QGIS → 外掛程式 → Python 主控台）：
-  exec(open(r"C:\\Users\\USER\\OneDrive\\文件\\project\\STATHUB\\scripts\\qgis_加入屋齡圖層.py", encoding="utf-8").read())
+  from pathlib import Path
+  import runpy
+  runpy.run_path(str(Path("請填專案根目錄") / "scripts" / "qgis_加入屋齡圖層.py"), run_name="__main__", init_globals=globals().copy())
 """
 import json
 
@@ -13,7 +15,9 @@ from qgis.core import (QgsFillSymbol, QgsGraduatedSymbolRenderer, QgsPalLayerSet
                        QgsTextFormat, QgsVectorLayer, QgsVectorLayerSimpleLabeling)
 from qgis.PyQt.QtGui import QColor, QFont
 
-_BASE = r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\行政區屋齡"
+from pathlib import Path
+_CASE = Path(__file__).resolve().parents[1] / "案件" / "臺北市_不動產交易分析"
+_BASE = str(_CASE / "行政區屋齡")
 _S1 = _BASE + r"\現況_地政局圖層"
 _S2 = _BASE + r"\成交時屋齡"
 
@@ -133,7 +137,7 @@ def add_all():
     from qgis.core import QgsRuleBasedRenderer, QgsSymbol
     g = _add_group(p, "分區塊容積使用率（去重後推算地上）")
     if g is not None:
-        lyr = QgsVectorLayer(r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\分區容積使用\去重版\分區塊_容積使用狀況_去重.shp|option:ENCODING=UTF-8",
+        lyr = QgsVectorLayer(str(_CASE / r"分區容積使用\去重版\分區塊_容積使用狀況_去重.shp|option:ENCODING=UTF-8"),
                              "分區塊容積使用率（去重後推算地上）", "ogr")
         specs = [('"USE_UP" IS NULL', "無法定容積率", "#DDDDDD"), ('"USE_UP" <= 50', "50% 以下", "#FFFFCC"), ('"USE_UP" > 50 AND "USE_UP" <= 100', "50～100%", "#FED976"),
                  ('"USE_UP" > 100 AND "USE_UP" <= 150', "100～150%", "#FD8D3C"), ('"USE_UP" > 150 AND "USE_UP" <= 250', "150～250%", "#E31A1C"), ('"USE_UP" > 250', "250% 以上", "#800026")]
@@ -150,7 +154,7 @@ def add_all():
     from qgis.core import QgsCategorizedSymbolRenderer, QgsRendererCategory
     g = _add_group(p, "中山區公有地分布（依權屬分類）")
     if g is not None:
-        lyr = QgsVectorLayer(r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\中山區_權屬\中山區_交易土地權屬.shp|option:ENCODING=UTF-8", "中山區交易地號－公有地權屬", "ogr")
+        lyr = QgsVectorLayer(str(_CASE / r"中山區_權屬\中山區_交易土地權屬.shp|option:ENCODING=UTF-8"), "中山區交易地號－公有地權屬", "ogr")
         cats = [("全部公有", "全部公有", "#08519C"), ("公私共有（公有持分未滿 100%）", "公私共有（公有持分未滿 100%）", "#FD8D3C"),
                 ("非公有（API 無公有所有權人）", "非公有（由空值推定）", "#D9D9D9"), ("無資料", "無資料", "#FFFFFF")]
         rcs = []
@@ -164,7 +168,7 @@ def add_all():
     # 6. 行政區×使用分區 公有土地占比（都發局使用分區圖 × 地政局公有土地圖層；公有僅含全部公有地號）
     g = _add_group(p, "使用分區公有土地占比（行政區×使用分區）")
     if g is not None:
-        lyr = QgsVectorLayer(r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\使用分區公私有土地\行政區_使用分區_公有占比_持分加權.shp|option:ENCODING=UTF-8", "公有土地占比－行政區×使用分區（可依 ZONE_CLS 篩選）", "ogr")
+        lyr = QgsVectorLayer(str(_CASE / r"使用分區公私有土地\行政區_使用分區_公有占比_持分加權.shp|option:ENCODING=UTF-8"), "公有土地占比－行政區×使用分區（可依 ZONE_CLS 篩選）", "ogr")
         bins = [(-0.1, 10, "0～10%", "#FFFFB2"), (10, 25, "10～25%", "#FED976"), (25, 50, "25～50%", "#FD8D3C"), (50, 75, "50～75%", "#E31A1C"), (75, 100.1, "75～100%", "#800026")]
         lyr.setRenderer(_graduated("PUB_PCT", bins))
         lyr.setCrs(crs)
@@ -174,7 +178,7 @@ def add_all():
     # 7. 土地開發熱區（三類交易筆數，小段；105～114 年）：土地買賣、二手房屋、預售屋各一層，僅土地買賣預設顯示
     g = _add_group(p, "土地開發熱區（三類交易筆數，小段）")
     if g is not None:
-        shp = r"C:\Users\USER\OneDrive\文件\project\STATHUB\案件\臺北市_不動產交易分析\土地開發熱區_三類\小段_三類交易筆數.shp|option:ENCODING=UTF-8"
+        shp = str(_CASE / r"土地開發熱區_三類\小段_三類交易筆數.shp|option:ENCODING=UTF-8")
         for fld, nm, cols, vis in (("N_LAND", "土地買賣", ["#F3F3F3", "#DCE9F5", "#A9C8E4", "#4C78A8", "#12385F"], True),
                                     ("N_USED", "二手房屋", ["#F3F3F3", "#FFFFB2", "#FECC5C", "#FD8D3C", "#E31A1C"], False),
                                     ("N_PRE", "預售屋", ["#F3F3F3", "#E5F2DC", "#B5DBA0", "#6BBF5E", "#1E6B2E"], False)):

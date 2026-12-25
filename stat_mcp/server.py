@@ -30,9 +30,54 @@ import tpe  # noqa: E402
 import tyc  # noqa: E402
 import hcc  # noqa: E402
 import lvr  # noqa: E402
+import geo  # noqa: E402
 import harvest  # noqa: E402
 import store  # noqa: E402
 from index import ROOT, build_index  # noqa: E402
+
+# ---------------------------------------------------------------- 取對縣市檢查（geo.py）
+def _area_gate(area, county=None):
+    """地區參數事前檢查。回傳 (check, error)：error 不為 None 時工具應直接回傳（縣市重名、縣市不符等）。"""
+    chk = geo.check_area_tokens([area], county) if area else {"結論": "通過", "說明": []}
+    return chk, ({"錯誤": "縣市檢查未通過，未查詢", "縣市檢查": chk} if chk["結論"] == "拒絕" else None)
+
+
+def _county_of_area(area, county=None):
+    """由地區參數推出縣市（縣市全名，或唯一所屬縣市的行政區）；推不出來回 None。"""
+    if county:
+        return geo.norm(county)
+    cs = geo.counties_matching(area)
+    if len(cs) == 1:
+        return cs[0]
+    owners = sorted({c for v in geo.districts_matching(area).values() for c in v})
+    return owners[0] if len(owners) == 1 else None
+
+
+def _attach_check(res, chk, area, rows_key="rows", label_key="地區", county=None):
+    """把事前檢查結果與取回資料的縣市驗證放進 res["縣市檢查"]。"""
+    c = _county_of_area(area, county) if area else county and geo.norm(county)
+    out = dict(chk)
+    if c and isinstance(res, dict):
+        rows = res.get(rows_key) or []
+        vals = [r.get(label_key) for r in rows] if (label_key and rows and isinstance(rows[0], dict)) else geo.flat_strings(rows)
+        post = geo.verify_labels(vals, c)
+        out.update({"驗證縣市": c, "資料驗證": post["結論"], "檢查筆數": post["檢查筆數"],
+                    "可辨識標籤": post["可辨識標籤"], "驗證範圍": "回傳列"})
+        if post["結論"] == "未驗證":
+            out["結論"] = "未驗證"
+            out["說明"] = list(out.get("說明", [])) + post["說明"]
+        elif post["結論"] == "通過" and (res.get("還有更多") or res.get("總列數", 0) > len(rows)):
+            out["結論"] = out["資料驗證"] = "抽查通過"
+        if post.get("外縣市標籤"):
+            out["外縣市標籤"] = post["外縣市標籤"]
+            out["說明"] = list(out.get("說明", [])) + post["說明"]
+            out["結論"] = "警告"
+    elif isinstance(res, dict):
+        out.update({"結論": "未驗證", "說明": list(out.get("說明", [])) + ["無指定或可推定縣市"]})
+    if isinstance(res, dict):
+        res["縣市檢查"] = out
+    return res
+
 
 INSTRUCTIONS = """統計資料機器人：查「某項統計資料該去哪裡拿、口徑是什麼、怎麼取數」，並可即時向政府平台取數。
 涵蓋全國 22 縣市主計處統計平台（來源 01/06/10/11-<縣市>）、農業部統計處、漁業署、農糧署、氣象署、三大普查、
@@ -217,7 +262,7 @@ def stat_pitfalls(query: str = "") -> list[dict]:
 
 @mcp.tool()
 def stat_query_dgbas(url: str, years: list[int] | None = None, areas: list[str] | None = None, max_rows: int = 300) -> dict:
-    """即時查詢嘉義縣（01a）、臺南市（06a）或屏東縣（10a）主計處資料庫查詢平台的統計項目。
+    """即時查詢嘉義縣、臺南市、屏東縣與縣市平台設定檔中的主計處統計項目。
 
     url: stat_search 目錄細項的 varval3.aspx 網址。
     years: 年度，民國或西元皆可（如 [113,114]）；空白＝全部年度。
@@ -343,7 +388,12 @@ def stat_db_list(query: str = "") -> list[dict]:
 def stat_db_find(query: str, year: int | None = None, area: str = "", source: str = "", limit: int = 100) -> dict:
     """在已入庫的數值中找資料：query 關鍵字（空白分隔＝同時符合）比對 分頁名＋表名＋列標籤＋欄標籤。
     year：民國年；area：地區（如 嘉義縣、新營區）；source：02／03／06b。
-    回傳每筆的 sheet_id、列欄標籤、數值與原始字樣。"""
+    回傳每筆的 sheet_id、列欄標籤、數值與原始字樣。
+    ⚠ area 若是縣市片段（嘉義、新竹）或重名行政區（東區、中正區）會被拒絕，請寫完整縣市名；06b 臺南年報查區名不受此限。"""
+    area = geo.norm(area)
+    _chk, _err = _area_gate(area, "臺南市" if source == "06b" else None)
+    if _err:
+        return _err
     con = _ro()
     sql = """SELECT f.sheet_id, s.sheet_name, s.title, f.row_label, f.col_label, f.year, f.area, f.value, f.raw, s.unit
              FROM facts f JOIN sheets s USING(sheet_id) WHERE 1=1"""
@@ -354,12 +404,16 @@ def stat_db_find(query: str, year: int | None = None, area: str = "", source: st
     if year is not None:
         sql += " AND f.year=?"; args.append(year)
     if area:
-        sql += " AND (f.area LIKE ? OR f.row_label LIKE ? OR f.col_label LIKE ?)"; args += [f"%{area}%"] * 3
+        sql += " AND (replace(replace(f.area,'台','臺'),' ','') LIKE ? OR replace(replace(f.row_label,'台','臺'),' ','') LIKE ? OR replace(replace(f.col_label,'台','臺'),' ','') LIKE ?)"; args += [f"%{geo.norm(area)}%"] * 3
     if source:
         sql += " AND f.source=?"; args.append(source)
-    rows = con.execute(sql + " LIMIT ?", args + [limit + 1]).fetchall()
+    try:
+        rows = con.execute(sql + " LIMIT ?", args + [limit + 1]).fetchall()
+    finally:
+        con.close()
     keys = ["sheet_id", "分頁", "表名", "列", "欄", "年度", "地區", "數值", "原始", "單位"]
-    return {"筆數": min(len(rows), limit), "還有更多": len(rows) > limit, "rows": [dict(zip(keys, r)) for r in rows[:limit]]}
+    return _attach_check({"筆數": min(len(rows), limit), "還有更多": len(rows) > limit, "rows": [dict(zip(keys, r)) for r in rows[:limit]]},
+                         _chk, area, county="臺南市" if source == "06b" else None)
 
 
 @mcp.tool()
@@ -400,8 +454,13 @@ def stat_fetch(source: str, qcode: str = "", year: int | None = None, year_begin
     source="fa"：year（民國年）、part（分包號，預設 "7" 漁業生產量／水產養殖面積）。
     source="tainan"：year（民國年）、part（章號，預設 "04" 農林漁牧）。
     query／area：在取回的數值中再以關鍵字、地區過濾（同 stat_db_find）。refresh=True 強制重抓。
-    先用 stat_search 找 qcode／分包／章；回傳的 sheet_id 可用 stat_db_sheet 核對原始格子。"""
+    先用 stat_search 找 qcode／分包／章；回傳的 sheet_id 可用 stat_db_sheet 核對原始格子。
+    ⚠ area 若是縣市片段（嘉義、新竹）或重名行政區（東區、中正區）會被拒絕；source="tainan" 查臺南各區不受此限。"""
     import sqlite3
+    area = geo.norm(area)
+    _chk, _err = _area_gate(area, "臺南市" if source == "tainan" else None)
+    if _err:
+        return _err
     downloaded = None
     con = store.connect()
     if source == "agrstat":
@@ -409,6 +468,9 @@ def stat_fetch(source: str, qcode: str = "", year: int | None = None, year_begin
         st = next((i.get("meta") for i in idx()["items"] if i["s"] == "02" and i["c"] == q), None)
         last = int(st["年度"].split("~")[1]) if st and st.get("年度") else 114
         yb, ye = year_begin or last - 10, year_end or last
+        if yb > ye:
+            con.close()
+            raise ValueError("起年不可晚於迄年")
         row = con.execute("SELECT note FROM datasets WHERE dataset_id=?", (f"agrstat:{q}",)).fetchone()
         have = re.match(r"(\d+)-(\d+)", row[0]) if row and row[0] else None
         if refresh or not have or int(have.group(1)) > yb or int(have.group(2)) < ye:
@@ -420,11 +482,15 @@ def stat_fetch(source: str, qcode: str = "", year: int | None = None, year_begin
             ds_filter += " AND f.year BETWEEN ? AND ?"
             args += [year_begin or 0, year_end or 999]
     elif source == "fa":
-        y, pk = int(year), str(part or "7")
-        n = con.execute("SELECT count(*) FROM datasets WHERE dataset_id LIKE ? AND note LIKE ?",
-                        (f"fa:{y}:%", f"第{pk}包%")).fetchone()[0]
+        y, pk = int(year), str(int(part or "7"))
+        n = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fa_packages'").fetchone()
+        if n:
+            n = con.execute("SELECT 1 FROM fa_packages WHERE year=? AND package=?", (y, pk)).fetchone()
         if refresh or not n:
             downloaded = harvest.harvest_fa(y, [int(pk)])
+            if not downloaded or any("error" in item or not item.get("facts") for item in downloaded):
+                con.close()
+                return {"錯誤": "漁業署分包不完整，未提供部分數值", "本次下載": downloaded}
         ds_filter = "f.dataset_id IN (SELECT dataset_id FROM datasets WHERE dataset_id LIKE ? AND note LIKE ?)"
         args = [f"fa:{y}:%", f"第{pk}包%"]
     elif source == "tainan":
@@ -434,6 +500,7 @@ def stat_fetch(source: str, qcode: str = "", year: int | None = None, year_begin
             downloaded = harvest.harvest_tainan(y, [c])
         ds_filter, args = "f.dataset_id=?", [f"tainan:{y}:{c}"]
     else:
+        con.close()
         return {"錯誤": "source 只接受 agrstat／fa／tainan"}
     con.close()
     sql = f"""SELECT f.sheet_id, s.sheet_name, s.title, f.row_label, f.col_label, f.year, f.area, f.value, f.raw, s.unit
@@ -442,14 +509,15 @@ def stat_fetch(source: str, qcode: str = "", year: int | None = None, year_begin
         sql += " AND (lower(s.sheet_name||' '||coalesce(s.title,'')||' '||f.row_label||' '||f.col_label) LIKE ?)"
         args.append(f"%{term}%")
     if area:
-        sql += " AND (f.area LIKE ? OR f.row_label LIKE ? OR f.col_label LIKE ?)"
-        args += [f"%{area}%"] * 3
+        sql += " AND (replace(replace(f.area,'台','臺'),' ','') LIKE ? OR replace(replace(f.row_label,'台','臺'),' ','') LIKE ? OR replace(replace(f.col_label,'台','臺'),' ','') LIKE ?)"
+        args += [f"%{geo.norm(area)}%"] * 3
     rows = _ro().execute(sql + " ORDER BY f.sheet_id, f.row_no, f.col_no LIMIT ?", args + [limit + 1]).fetchall()
     keys = ["sheet_id", "分頁", "表名", "列", "欄", "年度", "地區", "數值", "原始", "單位"]
     sheets = sorted({r[0] for r in rows})
-    return {"本次下載": downloaded or "否（資料庫已有）", "筆數": min(len(rows), limit), "還有更多": len(rows) > limit,
-            "sheet_ids": sheets[:50], "rows": [dict(zip(keys, r)) for r in rows[:limit]],
-            "提醒": "欄位標籤為解析器推定，寫進書件前用 stat_db_sheet 對照原始格子"}
+    return _attach_check({"本次下載": downloaded or "否（資料庫已有）", "筆數": min(len(rows), limit), "還有更多": len(rows) > limit,
+                          "sheet_ids": sheets[:50], "rows": [dict(zip(keys, r)) for r in rows[:limit]],
+                          "提醒": "欄位標籤為解析器推定，寫進書件前用 stat_db_sheet 對照原始格子"},
+                         _chk, area, county="臺南市" if source == "tainan" else None)
 
 # ====================================================================== 09 三大普查
 @mcp.tool()
@@ -481,6 +549,9 @@ def stat_census_query(census_name: str, items: list[str], rows: list[str] | None
     rows／cols：表側／表頭複分類（合計 ≤3，例 rows=["鄉鎮別"]、cols=["經營種類別"]），統計項必須能搭配。
     area：只回傳含此字串的列（如 "嘉義縣"、"臺南市"），不影響入庫內容。
     ⚠ 普查是 5 年一次；農林漁牧業普查最新為 109 年（114 年普查結果尚未發布），工業及服務業最新 110 年。"""
+    _chk, _err = _area_gate(area)
+    if _err:
+        return _err
     r = census.query(census_name, items, rows or [], cols or [])
     saved = None
     if save and r["data"] and not r["warnings"]:
@@ -496,9 +567,10 @@ def stat_census_query(census_name: str, items: list[str], rows: list[str] | None
         con.close()
     data = [{k: v for k, v in d.items() if k != "area"} for d in r["data"]
             if not area or any(area.replace("台", "臺") in str(v) for v in d.values())]
-    return {"普查": r["census"], "統計項": r["items"], "表側": r["rows"], "表頭": r["cols"], "總列數": len(r["data"]),
-            "回傳列數": min(len(data), limit), "data": data[:limit],
-            "警告": r["warnings"], "入庫": {k: saved[k] for k in ("dataset_id", "facts")} if saved else "未入庫"}
+    return _attach_check({"普查": r["census"], "統計項": r["items"], "表側": r["rows"], "表頭": r["cols"], "總列數": len(r["data"]),
+                          "回傳列數": min(len(data), limit), "data": data[:limit],
+                          "警告": r["warnings"], "入庫": {k: saved[k] for k in ("dataset_id", "facts")} if saved else "未入庫"},
+                         _chk, area, rows_key="data", label_key=None)
 
 @mcp.tool()
 def stat_census_tables(census_name: str, year: int, part: str = "", table: str = "", query: str = "", area: str = "",
@@ -512,6 +584,10 @@ def stat_census_tables(census_name: str, year: int, part: str = "", table: str =
       不給 table → 只列出該子頁有哪些表（不下載）。
     query／area：在取回的數值中再以關鍵字、地區過濾。refresh=True 強制重新下載。
     範例：stat_census_tables("農林漁牧", 109, part="臺南市", table="統計結果摘要", area="新營區")"""
+    _pc = geo.counties_matching(part)
+    _chk, _err = _area_gate(area, _pc[0] if len(_pc) == 1 else None)
+    if _err:
+        return _err
     tabs = census_tables.list_tables(census_name, year, part, table)
     if not table:
         return {"說明": "未指定 table，僅列出可用統計表；指定 table 後會下載入庫並回傳數值",
@@ -521,8 +597,11 @@ def stat_census_tables(census_name: str, year: int, part: str = "", table: str =
     con = store.connect()
     have = {r[0] for r in con.execute("SELECT dataset_id FROM datasets WHERE dataset_id LIKE ?", (f"censustab:{cname}:{year}:%",))}
     con.close()
-    need = [x for x in tabs if refresh or f"censustab:{cname}:{year}:{x['sub']}:{x['table']}" not in have]
-    downloaded = census_tables.harvest(cname, year, part, table) if need else "否（資料庫已有）"
+    need = [x for x in tabs if any(f["title"].lower().endswith((".ods", ".xlsx", ".xls")) for f in x["files"])
+            and (refresh or f"censustab:{cname}:{year}:{x['sub']}:{x['table']}" not in have)]
+    downloaded = census_tables.harvest(cname, year, part, table, pending=need) if need else "否（已有資料或僅 PDF）"
+    if isinstance(downloaded, list) and any("error" in item for item in downloaded):
+        return {"錯誤": "普查表下載或解析失敗，未提供部分數值", "本次下載": downloaded}
     ids = []
     for x in tabs:
         ids.append(f"censustab:{cname}:{year}:{x['sub']}:{x['table']}")
@@ -533,13 +612,14 @@ def stat_census_tables(census_name: str, year: int, part: str = "", table: str =
         sql += " AND (lower(s.title||' '||f.row_label||' '||f.col_label) LIKE ?)"
         args.append(f"%{term}%")
     if area:
-        sql += " AND (f.area LIKE ? OR f.row_label LIKE ?)"
-        args += [f"%{area.replace('台', '臺')}%"] * 2
+        sql += " AND (replace(replace(f.area,'台','臺'),' ','') LIKE ? OR replace(replace(f.row_label,'台','臺'),' ','') LIKE ?)"
+        args += [f"%{geo.norm(area)}%"] * 2
     rows = _ro().execute(sql + " ORDER BY f.sheet_id, f.row_no, f.col_no LIMIT ?", args + [limit + 1]).fetchall()
     keys = ["sheet_id", "dataset_id", "表名", "列", "欄", "年度", "地區", "數值", "原始", "單位"]
-    return {"本次下載": downloaded, "符合統計表": [x["table"] for x in tabs], "筆數": min(len(rows), limit),
-            "還有更多": len(rows) > limit, "rows": [dict(zip(keys, r)) for r in rows[:limit]],
-            "提醒": "數值以空白為千分位、「-」＝0；欄位標籤為推定，寫書件前用 stat_db_sheet 對照原始格子"}
+    return _attach_check({"本次下載": downloaded, "符合統計表": [x["table"] for x in tabs], "筆數": min(len(rows), limit),
+                          "還有更多": len(rows) > limit, "rows": [dict(zip(keys, r)) for r in rows[:limit]],
+                          "提醒": "數值以空白為千分位、「-」＝0；欄位標籤為推定，寫書件前用 stat_db_sheet 對照原始格子"},
+                         _chk, area, county=_pc[0] if len(_pc) == 1 else None)
 
 @mcp.tool()
 def stat_pingtung_yearbook(year: int | None = None, table: str = "", query: str = "", area: str = "", limit: int = 200) -> dict:
@@ -550,6 +630,9 @@ def stat_pingtung_yearbook(year: int | None = None, table: str = "", query: str 
       - 給 table → 107～113 年版為試算表（XLS／XLSX／ODS）：回傳解析後數值（可再用 query／area 過濾）；
         114 年版只有文字型 PDF：回傳原文文字，數值請改用附上的 10a 平台同號表網址（stat_query_dgbas）。
     ⚠ 屏東首頁的「統計年報資料庫」（winstapx PX-Web）已下線；可程式查詢的後繼為 10a 平台「統計年報查詢」，表號相同。"""
+    _chk, _err = _area_gate(area, "屏東縣")
+    if _err:
+        return _err
     eds = pingtung_yearbook.editions()
     y = int(year or max(int(k) for k in eds))
     info = pingtung_yearbook.ensure(y)
@@ -562,8 +645,9 @@ def stat_pingtung_yearbook(year: int | None = None, table: str = "", query: str 
             if _hit(text + " " + title, _terms(query)):
                 i = max(0, min(text.find(t) for t in _terms(query) if t in text) - 40) if any(t in text for t in _terms(query)) else 0
                 hits.append({"doc_id": doc_id, "年報": yy, "表號": tno, "表名": title, "片段": " ".join(text[i:i + 160].split())})
+        local_years = [r[0] for r in con.execute("SELECT DISTINCT year FROM docs WHERE source='10c' ORDER BY year")]
         con.close()
-        return {"已下載年度": [r for r in sorted(eds)], "命中": len(hits), "results": hits[:limit]}
+        return {"已下載年度": local_years, "目錄年度": sorted(eds), "命中": len(hits), "results": hits[:limit]}
     if not table:
         rows = con.execute("SELECT chapter, table_no, title, local_path FROM docs WHERE source='10c' AND year=? ORDER BY chapter, table_no", (y,)).fetchall()
         con.close()
@@ -587,14 +671,14 @@ def stat_pingtung_yearbook(year: int | None = None, table: str = "", query: str 
         sql += " AND lower(f.row_label||' '||f.col_label) LIKE ?"
         args.append(f"%{term}%")
     if area:
-        sql += " AND (f.area LIKE ? OR f.row_label LIKE ?)"
-        args += [f"%{area}%"] * 2
+        sql += " AND (replace(replace(f.area,'台','臺'),' ','') LIKE ? OR replace(replace(f.row_label,'台','臺'),' ','') LIKE ?)"
+        args += [f"%{geo.norm(area)}%"] * 2
     rows = _ro().execute(sql + " ORDER BY f.sheet_id, f.row_no, f.col_no LIMIT ?", args + [limit + 1]).fetchall()
     out["格式"] = "試算表（" + g["原始檔"].rsplit(".", 1)[-1].upper() + "，已解析數值）"
     out["筆數"] = min(len(rows), limit)
     out["還有更多"] = len(rows) > limit
     out["rows"] = [dict(zip(["sheet_id", "列", "欄", "年度", "地區", "數值", "原始"], r)) for r in rows[:limit]]
-    return out
+    return _attach_check(out, _chk, area, county="屏東縣")
 
 @mcp.tool()
 def stat_query_ntpc(table_id: str, years: list[int] | None = None, areas: list[str] | None = None, max_rows: int = 300) -> dict:
@@ -670,7 +754,7 @@ def stat_lvr(county: str, district: str | None = None, kind: str = "買賣", tar
     county：縣市（臺南市…）；district：鄉鎮市區片段；kind：買賣｜預售屋｜租賃；
     target：交易標的（土地／建物／車位／房地(土地+建物)… 精確比對，「房地」模糊比對）；
     zoning：使用分區或編定關鍵字（如 農牧用地、特定農業區、住宅區、乙種建築用地）；
-    date_from／date_to：交易日期，民國 yyymm 或 yyy（例 11401～11412）；未給日期取最近 4 季。
+    date_from／date_to：須成對提供，交易日期民國 yyymm 或 yyy（例 11401～11412）；未給取最近 4 季。
     seasons：直接指定季別（如 ["115S2"]）。缺的季會當場下載入 資料庫/lvr.sqlite（每季全國約 15 MB、13 萬筆）。
     exclude_special：統計時排除備註含親友、債權債務、含增建等特殊交易（rows 仍全列）。
     building_type：建物型態片段（公寓、華廈、住宅大樓、透天厝、套房、店面…）；main_use：主要用途片段（住家用、商業用…）；

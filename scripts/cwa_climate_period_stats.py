@@ -24,19 +24,23 @@ def annual_sun(y0,y1):
     return out
 
 def build(y0,y1):
-    r={'tmax':[],'tmean':[],'tmin':[],'rain':[],'sun':[],'n':[]}
-    for m in range(1,13):
-        r['tmax'].append(round(st.mean(series(y0,y1,'tmax',m)),1))
-        r['tmean'].append(round(st.mean(series(y0,y1,'tmean',m)),1))
-        r['tmin'].append(round(st.mean(series(y0,y1,'tmin',m)),1))
-        r['rain'].append(round(st.median(series(y0,y1,'rain',m)),1))
-        r['sun'].append(round(st.mean(series(y0,y1,'sun',m)),1))
-        r['n'].append(len(series(y0,y1,'tmean',m)))
-    r['tmax_y']=round(st.mean(r['tmax']),1); r['tmean_y']=round(st.mean(r['tmean']),1)
-    r['tmin_y']=round(st.mean(r['tmin']),1)
-    r['rain_y']=round(st.median(annual_rain(y0,y1)),1)
-    r['sun_y']=round(st.mean(annual_sun(y0,y1)),1)
-    r['years']=len(annual_rain(y0,y1))
+    keys = ("tmax", "tmean", "tmin", "rain", "sun")
+    r = {k: [] for k in keys}
+    r["有效年數"] = {k: [] for k in keys}
+    for m in range(1, 13):
+        for k in keys:
+            values = series(y0, y1, k, m)
+            r["有效年數"][k].append(len(values))
+            aggregate = st.median if k == "rain" else st.mean
+            r[k].append(round(aggregate(values), 1) if values else None)
+    r["n"] = r["有效年數"]["tmean"]
+    for key in keys[:3]:
+        valid = [x for x in r[key] if x is not None]
+        r[key + "_y"] = round(st.mean(valid), 1) if valid else None
+    rain, sun = annual_rain(y0, y1), annual_sun(y0, y1)
+    r["rain_y"] = round(st.median(rain), 1) if rain else None
+    r["sun_y"] = round(st.mean(sun), 1) if sun else None
+    r["years"] = len(rain)
     return r
 
 periods={'2016-2025':(2016,2025),'1991-2025':(1991,2025)}
@@ -54,5 +58,5 @@ for key,label in [('tmax','最高溫度(°C)'),('tmean','平均溫度(°C)'),('t
     print(f"{'原表91-20':<12}" + "".join(f"{v:>8}" for v in book[key]) + f"{'—':>10}")
     for p,r in res.items():
         yr = {'tmax':r['tmax_y'],'tmean':r['tmean_y'],'tmin':r['tmin_y'],'rain':r['rain_y'],'sun':r['sun_y']}[key]
-        print(f"{p:<12}" + "".join(f"{v:>8}" for v in r[key]) + f"{yr:>10}")
+        print(f"{p:<12}" + "".join(f"{v if v is not None else '—':>8}" for v in r[key]) + f"{yr if yr is not None else '—':>10}")
 print("\n完整年數:", {p:r['years'] for p,r in res.items()})

@@ -17,28 +17,17 @@ import time
 from pathlib import Path
 
 import requests
-import urllib3
 
-urllib3.disable_warnings()
+import geo
+
 B = "https://tsis.dbas.gov.taipei/statis/"
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "資料庫" / "11_各縣市主計處資料庫查詢平台" / "臺北市"
 
 
-def _session():
-    s = requests.Session()
-    s.verify = False
-    s.headers["User-Agent"] = "Mozilla/5.0"
-    return s
-
-
-def _getjson(s, url):
-    for k in range(4):
-        try:
-            return json.loads(s.get(url, timeout=180).text)
-        except (requests.RequestException, ValueError):
-            time.sleep(10 * (k + 1))
-    raise RuntimeError(f"讀不到 {url}")
+import stat_http as http_client
+from stat_http import session as _session
+from stat_http import get_json as _getjson
 
 
 def crawl():
@@ -79,6 +68,7 @@ def crawl():
     return cnt(root)
 
 
+@geo.county_guard("臺北市", None)
 def query(funid, years=None):
     """全選統計項與分類；years 給民國或西元年（取最小～最大），未給取最近 10 年。回傳 {meta, columns, rows}。"""
     s = _session()
@@ -102,6 +92,8 @@ def query(funid, years=None):
     # 不送時網站用預設選項（通常為「總計」），先求正確；分類細項請到網站查或日後補。
     url += f"&rdm=R{random.randint(1000000, 9999999)}"
     j = _getjson(s, url)
+    if not all(isinstance(j.get(key), list) for key in ("row", "col", "orgdata")):
+        raise ValueError("臺北平台缺少列、欄或原始值")
     cols = [" / ".join(x for x in c if x) for c in j.get("col", [])]
     org, out = j.get("orgdata") or [], j.get("outdata") or []
 
